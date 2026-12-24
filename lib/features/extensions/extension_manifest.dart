@@ -59,6 +59,14 @@ class ExtensionManifest {
   String get version => _text(json['version']) ?? '';
   String get description => _text(json['description']) ?? '';
 
+  /// "service worker" or "background page" when the extension has code
+  /// that runs in the background; null when it has none.
+  String? get backgroundKind => switch (json['background']) {
+    {'service_worker': String _} => 'service worker',
+    {'page': String _} || {'scripts': List _} => 'background page',
+    _ => null,
+  };
+
   /// Relative path of the toolbar popup page, if any.
   String? get popup =>
       _nonEmpty((json['action'] ?? json['browser_action']), 'default_popup');

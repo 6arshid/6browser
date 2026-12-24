@@ -66,11 +66,22 @@ class WebviewManager extends ValueNotifier<bool> {
 
   /// [cachePath] (6browser patch) is the folder for cookies, site data and
   /// cache. Only one process may use a folder at a time.
-  Future<void> initialize({String? userAgent, String? cachePath}) async {
+  ///
+  /// [cancelAllEcho] (6browser patch) makes echo cancellation remove
+  /// everything the computer plays from the microphone, not only this
+  /// browser's own sound. Read once, when the engine starts.
+  Future<void> initialize({
+    String? userAgent,
+    String? cachePath,
+    bool cancelAllEcho = false,
+  }) async {
     _creatingCompleter = Completer<void>();
     try {
       if (cachePath != null && cachePath.isNotEmpty) {
         await pluginChannel.invokeMethod('setCachePath', cachePath);
+      }
+      if (cancelAllEcho) {
+        await pluginChannel.invokeMethod('setCancelAllEcho', true);
       }
       if (userAgent != null && userAgent.isNotEmpty) {
         await pluginChannel.invokeMethod('init', userAgent);
@@ -335,20 +346,33 @@ class WebviewManager extends ValueNotifier<bool> {
 
   int _devToolsId = 0;
   final _devToolsCalls = <int, Completer<Map<String, dynamic>>>{};
+  final _devToolsEvents = StreamController<Map<String, dynamic>>.broadcast();
+
+  /// 6browser patch: DevTools protocol events from the private pipe, as
+  /// sent: `method`, `params` and, for a target attached with
+  /// `Target.attachToTarget` (flatten), its `sessionId`.
+  Stream<Map<String, dynamic>> get devToolsEvents => _devToolsEvents.stream;
 
   /// 6browser patch: sends a DevTools protocol command to the browser target
-  /// over the app's private pipe (Windows only) and returns its result.
-  /// Throws [DevToolsException] when the command fails, and
+  /// over the app's private pipe (Windows only) and returns its result; with
+  /// [sessionId], to the target attached as that session. Throws
+  /// [DevToolsException] when the command fails, and
   /// [MissingPluginException] where the pipe is not available.
   Future<Map<String, dynamic>> devTools(String method,
-      [Map<String, dynamic> params = const {}]) async {
+      [Map<String, dynamic> params = const {}, String? sessionId]) async {
     await ready;
     final id = ++_devToolsId;
     final call = Completer<Map<String, dynamic>>();
     _devToolsCalls[id] = call;
     try {
-      await pluginChannel.invokeMethod('devToolsSend',
-          jsonEncode({'id': id, 'method': method, 'params': params}));
+      await pluginChannel.invokeMethod(
+          'devToolsSend',
+          jsonEncode({
+            'id': id,
+            'method': method,
+            'params': params,
+            if (sessionId != null) 'sessionId': sessionId,
+          }));
     } on PlatformException {
       _devToolsCalls.remove(id);
       throw DevToolsException('$method could not be sent');
@@ -366,7 +390,10 @@ class WebviewManager extends ValueNotifier<bool> {
     final message = jsonDecode(text);
     if (message is! Map<String, dynamic>) return;
     final call = _devToolsCalls.remove(message['id']);
-    if (call == null) return; // an event; none are subscribed to
+    if (call == null) {
+      if (message['method'] is String) _devToolsEvents.add(message);
+      return;
+    }
     final error = message['error'];
     if (error is Map) {
       call.completeError(DevToolsException('${error['message']}'));

@@ -46,6 +46,9 @@ public:
     // 6browser patch: "<read handle>,<write handle>" of the private DevTools
     // pipe (Windows), passed to Chromium as --remote-debugging-io-pipes.
     void SetDevToolsPipes(const std::string& pipes) { m_devToolsPipes = pipes; }
+    // 6browser patch: echo cancellation that also removes other programs'
+    // sound from the microphone; see OnBeforeCommandLineProcessing.
+    void SetCancelAllEcho(bool enable) { m_cancelAllEcho = enable; }
 
     // CefRenderProcessHandler methods.
     void OnWebKitInitialized() override;
@@ -82,6 +85,7 @@ private:
     bool                            m_bEnableGPU = false;               //enable gpu
     CefString                       m_strFilterDomain;                  //insecure domain whitelist
     std::string                     m_devToolsPipes;                    //6browser: private DevTools pipe handles
+    bool                            m_cancelAllEcho = false;            //6browser: system loopback as the echo reference
 
     CefRefPtr<WebviewHandler>       m_handler;                          //webview handler for main process
     std::shared_ptr<CefJSBridge>	m_render_js_bridge;                 //js bridge for render process

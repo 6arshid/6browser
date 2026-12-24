@@ -13,6 +13,7 @@ import '../../data/providers.dart';
 import '../downloads/download_utils.dart';
 import '../extensions/extension_service.dart';
 import '../profiles/profiles.dart';
+import '../settings/app_settings.dart';
 import 'tabs_state.dart';
 import 'url_input.dart';
 
@@ -91,7 +92,12 @@ class TabsController extends Notifier<TabsState> {
 
   /// Starts the engine and opens the first tab.
   Future<void> start() async {
-    await _engine.initialize();
+    // Read from the database itself: the settings stream may not have
+    // answered yet, and the engine takes this only when it starts.
+    final echo = await ref
+        .read(databaseProvider)
+        .getSetting(echoCancellationKey);
+    await _engine.initialize(cancelAllEcho: AppSettings.cancelAllEchoOf(echo));
     // Installed extensions first, so they also apply to the first page. A
     // slow load must not keep the window empty.
     await ref

@@ -288,6 +288,42 @@ class ExtensionsController extends Notifier<List<InstalledExtension>> {
     return x;
   }
 
+  /// Loads the extension's files again, as Chrome's reload button: what a
+  /// developer does after changing them. Turns it on if it was off. When
+  /// the engine now rejects it, throws and keeps the reason on the entry.
+  Future<InstalledExtension> reload(String id) => _locked(() async {
+    final host = _host;
+    final x = state.where((e) => e.id == id).firstOrNull;
+    if (host == null || x == null) {
+      throw StateError('The extension is not installed');
+    }
+    try {
+      final manifest = ExtensionManifest.load(Directory(x.path));
+      if (manifest.isTheme) throw const NotAnExtensionException();
+      // A changed "key" changes the id.
+      final fresh = InstalledExtension(
+        id: await host.load(x.path),
+        path: x.path,
+        manifest: manifest,
+        pinned: x.pinned,
+        copied: x.copied,
+        running: true,
+      );
+      // The old one would keep running beside the new one.
+      if (fresh.id != id && x.running) await host.unload(id);
+      state = [for (final e in state) e.id == id ? fresh : e];
+      await _save();
+      return fresh;
+    } on Object catch (e) {
+      _replace(id, (old) => old.copyWith(error: () => _reason(e)));
+      rethrow;
+    }
+  });
+
+  /// A console on the extension's background, or null when none is running.
+  Future<ExtensionConsole?> inspectBackground(String id) async =>
+      _host?.inspectBackground(id);
+
   /// Removes the extension and the data it stored.
   Future<void> remove(String id) => _locked(() async {
     final x = state.where((e) => e.id == id).firstOrNull;
@@ -318,6 +354,13 @@ class ExtensionsController extends Notifier<List<InstalledExtension>> {
     _replace(id, (e) => e.copyWith(pinned: pinned));
     await _save();
   });
+
+  static String _reason(Object e) => switch (e) {
+    FileSystemException() => 'manifest.json could not be read',
+    FormatException(:final message) => 'manifest.json is not valid: $message',
+    NotAnExtensionException() => 'This is a theme, not an extension',
+    _ => '$e',
+  };
 
   void _replace(String id, InstalledExtension Function(InstalledExtension) f) {
     state = [for (final e in state) e.id == id ? f(e) : e];

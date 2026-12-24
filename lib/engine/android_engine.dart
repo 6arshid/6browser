@@ -18,7 +18,10 @@ import 'browser_engine.dart';
 /// notes on [AndroidBrowserView].
 class AndroidEngine implements BrowserEngine {
   @override
-  Future<void> initialize() async {}
+  Future<void> initialize({bool cancelAllEcho = false}) async {}
+
+  @override
+  bool get canCancelAllEcho => false;
 
   // The platform WebView does not expose per-tab download events through
   // webview_flutter's high-level API yet.

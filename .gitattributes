@@ -1,2 +1,6 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# Patches keep their line endings, or `git apply` rejects them.
+tool/cef_patches/*.diff -text
+tool/cef_patches/*.patch -text

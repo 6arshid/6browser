@@ -634,6 +634,13 @@ namespace webview_cef {
 			initCallback();
 			result(1, nullptr);
 		}
+		else if (name.compare("setCancelAllEcho") == 0) {
+			// 6browser patch: must come before "init", like setCachePath.
+			if (values != nullptr && app) {
+				app->SetCancelAllEcho(webview_value_get_bool(values));
+			}
+			result(1, nullptr);
+		}
 		else if (name.compare("setCachePath") == 0) {
 			// 6browser patch: must come before "init"; CEF reads it once.
 			if (values != nullptr) {

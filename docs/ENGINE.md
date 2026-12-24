@@ -162,8 +162,8 @@ Google Meet call heard themselves (why audio was refused until now). Now:
   MediaStreamAudioDestinationNode 150 ms ahead and adds that track to the
   stream. Stopping the audio track, the video ending, navigation or closing
   the tab stops the capture. Limitation: sound from other 6browser tabs is
-  left out too (Chrome's own system audio with restrictOwnAudio behaves the
-  same).
+  left out too; see "Echo in calls and shared tab audio" below for why and
+  for the engine patch that lifts it.
 
 Tests: `test/site_permissions_test.dart`, `test/screen_share_test.dart`,
 `test/page_dialogs_test.dart`, `node --test tool/desktop_screen_share_test.cjs`
@@ -387,6 +387,91 @@ patch (Chromium's `ExtensionTabUtil` only knows Chrome `Browser` windows);
 "Add to Chrome" on the store itself (its `webstorePrivate` path crashes this
 engine and stays removed); badges; macOS/Linux pipe.
 
+
+**Developer mode (2026-12-24).** A switch on the Extensions page (setting
+`extensionsDeveloperMode`), as on chrome://extensions. It adds a bar with
+"Load unpacked" and "Install .crx or .zip", and on every card the manifest
+version, where the files are, and:
+
+- **Reload**: reads manifest.json again and sends `Extensions.loadUnpacked`
+  for the same folder, which replaces the running copy (same id; the service
+  worker restarts). A rejected reload keeps the engine's reason on the card.
+- **Background console**: `Target.getTargets` finds the extension's
+  `service_worker` (or `background_page`) target, `Target.attachToTarget
+  {flatten: true}` opens a session on the private pipe, and `Runtime.enable` +
+  `Log.enable` deliver what it logs (the engine replays what it remembers).
+  A line of JavaScript runs there with `Runtime.evaluate` (replMode).
+  `lib/engine/cdp_console.dart` turns the messages into lines;
+  `lib/features/extensions/extension_console.dart` is the page. A service
+  worker that is not running has no target: the page says so. When it stops,
+  the session detaches and the console says so.
+
+Checked in the real engine with `node tool/echo_probe/probe.mjs
+--scenario=extension` (loads a small MV3 extension, reloads it, evaluates in
+its worker, reads its console, unloads it).
+
+## Echo in calls and shared tab audio (2026-12-24)
+
+Report: sound echoes in Google Meet, with and without a screen share, and
+"share screen with audio" does not share the audio.
+
+**Tool.** `tool/engine_probe.dart` (the real engine with every site request
+answered) and `tool/echo_probe/` (a page and a node script) measure, on the
+computer's real speaker and microphone, how much of a sound comes back through
+the microphone with and without echo cancellation, and what a share's audio
+track carries. `--target=edge` gives a baseline. For a computer that is busy
+playing something else, `tone=3000` uses a quiet tone and reports its level
+alone. Build the probe with `flutter build windows --profile -t
+tool/engine_probe.dart`.
+
+**What the engine cancels.** Chromium's echo canceller removes what *the
+browser* plays (measured 30 to 34 dB, down to the room's noise floor, for call
+audio and for page audio). It does not know about other programs: their sound
+came back through the microphone untouched (0.5 dB), also while that same
+sound was being shared as system audio, so the others heard it twice. That is
+the echo with a share.
+
+- `SystemLoopbackAsAecReference` is in this CEF and makes the canceller use
+  everything the computer plays as its reference. Enabling the feature alone
+  changes nothing; its parameter `forced_on/true` does (other programs'
+  sound: cancelled by 25 dB; call audio still 33 dB). It costs about 170 ms of
+  microphone delay (179 ms against 9 ms measured). A page can also ask per
+  stream with `echoCancellation: "all"`; `applyConstraints` on a live track
+  does nothing.
+- So: `WebviewApp::SetCancelAllEcho` (plugin method `setCancelAllEcho`, before
+  `init`) appends the feature with its parameter. Settings > Calls > "Cancel
+  echo from all sound on this computer" (setting `echoCancellation`, on unless
+  it is "browser") decides at start; a change needs a restart.
+- No fault was found for echo without a share when only the browser plays.
+  The new mode also covers other programs; what no browser can fix: the same
+  call open on two devices in one room, and the other side's own echo.
+
+**Other tabs in a share.** The system audio capture leaves out the whole
+process tree, so a video in another 6browser tab is not shared (another
+program's sound is: measured). The intended fix is Chrome's restrictOwnAudio:
+add every tab but the sharing one back, by tapping each tab with
+`CefAudioHandler`. Built and measured: the other tab's tone arrives in the
+share at exactly its level and the sharing tab's own stays out. **But stock CEF
+silences a tab while it is tapped** (`mute_source = true` in
+`libcef/browser/audio_loopback_stream_creator.cc`; the handler was made for
+apps like OBS that play the sound themselves): the tab is heard for a moment
+and then only the tap gets it. CEF asks for the handler when a tab becomes
+audible, so the tap cannot be limited to the time of a share either. This
+cannot be shipped on the stock engine.
+
+- `tool/cef_patches/unmuted_audio_tap.patch`: the one-line CEF change (applies
+  to the checkout in `E:\cef_build\cg\cef`). Needs a full CEF build (the
+  Chromium tree was deleted after the codecs build; the tarball is still in
+  `src_archive`).
+- `tool/cef_patches/tab_audio_tap_plugin.diff`: the plugin side (tap in
+  `webview_handler`, mixer in `system_audio_win`), parked until the engine is
+  rebuilt. It turns itself on only when the distribution carries
+  `UNMUTED_AUDIO_TAP.txt`. To check when enabling: the mix is driven by the
+  clock, so listen for drift against the capture device over a long share.
+- Not possible without a patch: CEF answers every desktop audio request with
+  the plain `"loopback"` device (`media_access_query.cc`), so Chromium's own
+  restrictOwnAudio path (Chrome's `desktop_capture_devices_util`) is never
+  reached.
 
 ## Voice commands (2026-11-08)
 

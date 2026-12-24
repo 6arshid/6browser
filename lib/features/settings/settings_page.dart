@@ -207,6 +207,29 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                   title: 'Site permissions',
                   child: SitePermissionsSettings(),
                 ),
+                if (ref.watch(engineProvider).canCancelAllEcho)
+                  _Section(
+                    icon: Icons.headset_mic_outlined,
+                    title: 'Calls',
+                    child: SwitchListTile(
+                      key: const ValueKey('cancel-all-echo'),
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text(
+                        'Cancel echo from all sound on this computer',
+                      ),
+                      subtitle: const Text(
+                        'Keeps other apps and shared system audio out of '
+                        'your microphone, not only the call itself. Your '
+                        'voice is sent about 0.2 seconds later. Takes '
+                        'effect when 6browser restarts.',
+                      ),
+                      value: s.cancelAllEcho,
+                      onChanged: (v) => db.setSetting(
+                        echoCancellationKey,
+                        v ? 'all' : 'browser',
+                      ),
+                    ),
+                  ),
                 _Section(
                   icon: Icons.shield_outlined,
                   title: 'Privacy',

@@ -134,7 +134,9 @@ class ShotEngine implements BrowserEngine {
   @override
   Stream<DownloadEvent> get downloads => const Stream.empty();
   @override
-  Future<void> initialize() async {}
+  Future<void> initialize({bool cancelAllEcho = false}) async {}
+  @override
+  bool get canCancelAllEcho => false;
   @override
   BrowserView createView({
     required String initialUrl,

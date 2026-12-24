@@ -3,12 +3,17 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:archive/archive.dart';
+import 'package:browser6/data/database.dart';
+import 'package:browser6/data/providers.dart';
+import 'package:browser6/engine/cdp_console.dart';
 import 'package:browser6/features/extensions/crx.dart';
+import 'package:browser6/features/extensions/extension_console.dart';
 import 'package:browser6/features/extensions/extension_install.dart';
 import 'package:browser6/features/extensions/extension_manifest.dart';
 import 'package:browser6/features/extensions/extension_service.dart';
 import 'package:browser6/features/extensions/extension_toolbar.dart';
 import 'package:browser6/features/extensions/extensions_page.dart';
+import 'package:browser6/features/settings/app_settings.dart';
 import 'package:browser6/features/tabs/tabs_controller.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -285,6 +290,441 @@ void main() {
       expect(x.copied, isFalse);
       await ctl().remove(x.id);
       expect(dir.existsSync(), isTrue);
+    });
+  });
+
+  group('developer tools', () {
+    late Directory root;
+    late Directory source;
+    late FakeExtensionHost host;
+    late ProviderContainer c;
+
+    setUp(() {
+      root = Directory.systemTemp.createTempSync('ext_dev');
+      source = Directory('${root.path}/src/myext')..createSync(recursive: true);
+      host = FakeExtensionHost();
+      c = ProviderContainer(
+        overrides: [
+          engineProvider.overrideWithValue(FakeEngine()..extensions = host),
+          extensionsDirProvider.overrideWith((ref) async => root),
+        ],
+      );
+    });
+
+    tearDown(() {
+      c.dispose();
+      root.deleteSync(recursive: true);
+    });
+
+    ExtensionsController ctl() => c.read(extensionsProvider.notifier);
+
+    void write(Map<String, Object> m) =>
+        File('${source.path}/manifest.json').writeAsStringSync(jsonEncode(m));
+
+    test('reload reads the changed files and loads them again', () async {
+      write({'manifest_version': 3, 'name': 'Mine', 'version': '1'});
+      final x = await ctl().loadUnpacked(source.path);
+      await ctl().setPinned(x.id, true);
+      expect(x.manifest.backgroundKind, isNull);
+
+      write({
+        'manifest_version': 3,
+        'name': 'Mine, improved',
+        'version': '2',
+        'background': {'service_worker': 'sw.js'},
+      });
+      final fresh = await ctl().reload(x.id);
+      expect(fresh.name, 'Mine, improved');
+      expect(fresh.manifest.backgroundKind, 'service worker');
+      expect(host.loads[source.path], 2);
+      final listed = c.read(extensionsProvider).single;
+      expect(listed.name, 'Mine, improved');
+      expect(listed.pinned, isTrue);
+      expect(listed.copied, isFalse);
+      expect(listed.error, isNull);
+    });
+
+    test('a reload the engine rejects keeps the reason', () async {
+      write({'manifest_version': 3, 'name': 'Mine', 'version': '1'});
+      final x = await ctl().loadUnpacked(source.path);
+      host.failNextLoad = 'Manifest is not valid';
+      await expectLater(ctl().reload(x.id), throwsStateError);
+      final listed = c.read(extensionsProvider).single;
+      expect(listed.error, contains('Manifest is not valid'));
+      expect(listed.name, 'Mine');
+
+      // Fixed: the next reload clears it.
+      await ctl().reload(x.id);
+      expect(c.read(extensionsProvider).single.error, isNull);
+    });
+
+    test('a reload with broken JSON says so', () async {
+      write({'manifest_version': 3, 'name': 'Mine', 'version': '1'});
+      final x = await ctl().loadUnpacked(source.path);
+      File('${source.path}/manifest.json').writeAsStringSync('{ nope');
+      await expectLater(ctl().reload(x.id), throwsFormatException);
+      expect(
+        c.read(extensionsProvider).single.error,
+        contains('manifest.json is not valid'),
+      );
+      expect(host.loads[source.path], 1);
+    });
+
+    test('background kinds', () {
+      ExtensionManifest of(Map<String, Object> more) =>
+          ExtensionManifest.parse(jsonEncode({'name': 'x', ...more}));
+      expect(
+        of({
+          'background': {'service_worker': 'a.js'},
+        }).backgroundKind,
+        'service worker',
+      );
+      expect(
+        of({
+          'background': {
+            'scripts': ['a.js'],
+          },
+        }).backgroundKind,
+        'background page',
+      );
+      expect(
+        of({
+          'background': {'page': 'bg.html'},
+        }).backgroundKind,
+        'background page',
+      );
+      expect(of({}).backgroundKind, isNull);
+    });
+  });
+
+  group('extensions page, developer mode', () {
+    late Directory root;
+    late Directory source;
+    late FakeExtensionHost host;
+    late AppDatabase db;
+
+    setUp(() {
+      root = Directory.systemTemp.createTempSync('ext_page');
+      source = Directory('${root.path}/src/myext')..createSync(recursive: true);
+      File('${source.path}/manifest.json').writeAsStringSync(
+        jsonEncode({
+          'manifest_version': 3,
+          'name': 'Mine',
+          'version': '1',
+          'background': {'service_worker': 'sw.js'},
+        }),
+      );
+      host = FakeExtensionHost();
+      db = AppDatabase.inMemory();
+    });
+
+    tearDown(() async {
+      await db.close();
+      root.deleteSync(recursive: true);
+    });
+
+    /// The page with one unpacked extension loaded.
+    Future<String> pumpPage(WidgetTester tester) async {
+      tester.view.physicalSize = const Size(1400, 1000);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      late String id;
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            engineProvider.overrideWithValue(FakeEngine()..extensions = host),
+            extensionsDirProvider.overrideWith((ref) async => root),
+            databaseProvider.overrideWithValue(db),
+          ],
+          child: MaterialApp(
+            home: Consumer(
+              builder: (context, ref, _) {
+                ref.watch(extensionsProvider);
+                return const ExtensionsPage();
+              },
+            ),
+          ),
+        ),
+      );
+      final container = ProviderScope.containerOf(
+        tester.element(find.byType(ExtensionsPage)),
+      );
+      await tester.runAsync(() async {
+        id =
+            (await container
+                    .read(extensionsProvider.notifier)
+                    .loadUnpacked(source.path))
+                .id;
+      });
+      await tester.pump();
+      return id;
+    }
+
+    Future<void> turnOn(WidgetTester tester) async {
+      await tester.tap(find.byKey(const ValueKey('developer-mode')));
+      // The database answers over a stream: give it time to come round.
+      for (var i = 0; i < 5; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump(const Duration(milliseconds: 20));
+      }
+    }
+
+    /// Unmounts, so drift's stream subscriptions cancel, and flushes their
+    /// timers.
+    Future<void> finish(WidgetTester tester) async {
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(milliseconds: 10));
+    }
+
+    testWidgets('is off at first and hides the tools', (tester) async {
+      final id = await pumpPage(tester);
+      expect(find.text('Mine  1'), findsOneWidget);
+      expect(find.byKey(const ValueKey('load-unpacked')), findsNothing);
+      expect(find.byKey(ValueKey('reload-$id')), findsNothing);
+      expect(find.byKey(ValueKey('console-$id')), findsNothing);
+      await finish(tester);
+    });
+
+    testWidgets('shows the tools and is remembered', (tester) async {
+      final id = await pumpPage(tester);
+      await turnOn(tester);
+      expect(find.byKey(const ValueKey('load-unpacked')), findsOneWidget);
+      expect(find.byKey(ValueKey('reload-$id')), findsOneWidget);
+      expect(find.byKey(ValueKey('console-$id')), findsOneWidget);
+      expect(
+        find.text('Manifest V3 · unpacked folder · service worker'),
+        findsOneWidget,
+      );
+      late String? stored;
+      await tester.runAsync(
+        () async => stored = await db.getSetting(extensionDeveloperModeKey),
+      );
+      expect(stored, 'true');
+      await finish(tester);
+    });
+
+    testWidgets('Reload loads the folder again', (tester) async {
+      final id = await pumpPage(tester);
+      await turnOn(tester);
+      await tester.runAsync(() async {
+        await tester.tap(find.byKey(ValueKey('reload-$id')));
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      });
+      await tester.pump();
+      expect(host.loads[source.path], 2);
+      expect(find.text('"Mine" reloaded'), findsOneWidget);
+      await tester.pumpAndSettle(const Duration(seconds: 5));
+      await finish(tester);
+    });
+
+    testWidgets('Background console opens, or says nothing is running', (
+      tester,
+    ) async {
+      final id = await pumpPage(tester);
+      await turnOn(tester);
+      await tester.tap(find.byKey(ValueKey('console-$id')));
+      await tester.pump();
+      await tester.pump();
+      expect(find.textContaining('is not running right now'), findsOneWidget);
+
+      final console = host.console = FakeExtensionConsole();
+      await tester.tap(find.byKey(ValueKey('console-$id')));
+      await tester.pumpAndSettle();
+      expect(find.text('Console: Mine'), findsOneWidget);
+
+      await tester.pageBack();
+      await tester.pumpAndSettle(const Duration(seconds: 5));
+      expect(console.closed, isTrue);
+      await finish(tester);
+    });
+  });
+
+  group('extension console', () {
+    Future<FakeExtensionConsole> pumpConsole(WidgetTester tester) async {
+      final console = FakeExtensionConsole();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: ExtensionConsolePage(name: 'Mine', console: console),
+        ),
+      );
+      return console;
+    }
+
+    testWidgets('shows what the background logs', (tester) async {
+      final console = await pumpConsole(tester);
+      expect(find.textContaining('Attached to'), findsOneWidget);
+      console.controller
+        ..add(
+          const ConsoleEntry(ConsoleLevel.log, 'started', source: 'sw.js:1'),
+        )
+        ..add(const ConsoleEntry(ConsoleLevel.error, 'TypeError: x is null'));
+      await tester.pump();
+      await tester.pump();
+      expect(find.text('started'), findsOneWidget);
+      expect(find.text('sw.js:1'), findsOneWidget);
+      expect(find.text('TypeError: x is null'), findsOneWidget);
+      expect(find.byIcon(Icons.cancel_outlined), findsOneWidget);
+    });
+
+    testWidgets('runs what is typed and shows the result', (tester) async {
+      final console = await pumpConsole(tester);
+      await tester.enterText(
+        find.byKey(const ValueKey('console-input')),
+        ' chrome.runtime.id ',
+      );
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pump();
+      await tester.pump();
+      expect(console.evaluated, ['chrome.runtime.id']);
+      expect(find.text('chrome.runtime.id'), findsOneWidget);
+      expect(find.text('result of chrome.runtime.id'), findsOneWidget);
+
+      await tester.tap(find.byTooltip('Clear console'));
+      await tester.pump();
+      expect(find.text('result of chrome.runtime.id'), findsNothing);
+    });
+
+    testWidgets('says when the background stopped', (tester) async {
+      final console = await pumpConsole(tester);
+      console.stop();
+      await tester.pump();
+      await tester.pump();
+      expect(find.textContaining('The background stopped'), findsOneWidget);
+      final input = tester.widget<TextField>(
+        find.byKey(const ValueKey('console-input')),
+      );
+      expect(input.enabled, isFalse);
+    });
+
+    testWidgets('keeps only the newest lines', (tester) async {
+      final console = await pumpConsole(tester);
+      for (var i = 0; i < 2100; i++) {
+        console.controller.add(ConsoleEntry(ConsoleLevel.log, 'line $i'));
+      }
+      await tester.pump();
+      await tester.pump();
+      final list = tester.widget<ListView>(find.byType(ListView));
+      expect(list.childrenDelegate.estimatedChildCount, 2000);
+    });
+  });
+
+  group('DevTools messages as console lines', () {
+    test('console.log with a string, a number and an object', () {
+      final e = consoleEntryOf('Runtime.consoleAPICalled', {
+        'type': 'log',
+        'args': [
+          {'type': 'string', 'value': 'count'},
+          {'type': 'number', 'value': 3, 'description': '3'},
+          {
+            'type': 'object',
+            'className': 'Object',
+            'description': 'Object',
+            'preview': {
+              'overflow': false,
+              'properties': [
+                {'name': 'a', 'type': 'number', 'value': '1'},
+                {'name': 'b', 'type': 'string', 'value': 'x'},
+              ],
+            },
+          },
+        ],
+        'stackTrace': {
+          'callFrames': [
+            {
+              'url': 'chrome-extension://abc/js/background.js',
+              'lineNumber': 11,
+            },
+          ],
+        },
+      })!;
+      expect(e.level, ConsoleLevel.log);
+      expect(e.text, 'count 3 {a: 1, b: "x"}');
+      expect(e.source, 'background.js:12');
+    });
+
+    test('levels', () {
+      ConsoleLevel of(String type) => consoleEntryOf(
+        'Runtime.consoleAPICalled',
+        {'type': type, 'args': <Object>[]},
+      )!.level;
+      expect(of('warning'), ConsoleLevel.warning);
+      expect(of('error'), ConsoleLevel.error);
+      expect(of('assert'), ConsoleLevel.error);
+      expect(of('info'), ConsoleLevel.info);
+      expect(of('debug'), ConsoleLevel.log);
+    });
+
+    test('an uncaught exception and a browser log entry', () {
+      final thrown = consoleEntryOf('Runtime.exceptionThrown', {
+        'exceptionDetails': {
+          'text': 'Uncaught',
+          'url': 'chrome-extension://abc/sw.js',
+          'lineNumber': 0,
+          'exception': {
+            'type': 'object',
+            'subtype': 'error',
+            'description': 'TypeError: x is not a function\n    at sw.js:1:1',
+          },
+        },
+      })!;
+      expect(thrown.level, ConsoleLevel.error);
+      expect(thrown.text, startsWith('TypeError: x is not a function'));
+      expect(thrown.source, 'sw.js:1');
+
+      final entry = consoleEntryOf('Log.entryAdded', {
+        'entry': {'level': 'warning', 'text': 'Blocked by CSP', 'url': ''},
+      })!;
+      expect(entry.level, ConsoleLevel.warning);
+      expect(entry.text, 'Blocked by CSP');
+      expect(entry.source, '');
+      expect(consoleEntryOf('Target.targetCreated', {}), isNull);
+    });
+
+    test('evaluation results', () {
+      String of(Map<String, dynamic> result) =>
+          evaluationEntryOf({'result': result}).text;
+      expect(of({'type': 'string', 'value': 'hi'}), '"hi"');
+      expect(of({'type': 'number', 'value': 2, 'description': '2'}), '2');
+      expect(of({'type': 'undefined'}), 'undefined');
+      expect(of({'type': 'object', 'subtype': 'null', 'value': null}), 'null');
+      expect(of({'type': 'number', 'unserializableValue': 'NaN'}), 'NaN');
+      expect(
+        of({
+          'type': 'object',
+          'subtype': 'array',
+          'className': 'Array',
+          'description': 'Array(2)',
+          'preview': {
+            'properties': [
+              {'name': '0', 'type': 'number', 'value': '1'},
+              {'name': '1', 'type': 'string', 'value': 'a'},
+            ],
+          },
+        }),
+        '[1, "a"]',
+      );
+      expect(
+        of({
+          'type': 'function',
+          'className': 'Function',
+          'description': 'function f() {}',
+        }),
+        'function f() {}',
+      );
+      final thrown = evaluationEntryOf({
+        'result': {'type': 'object', 'subtype': 'error'},
+        'exceptionDetails': {
+          'text': 'Uncaught',
+          'exception': {
+            'type': 'object',
+            'description': 'ReferenceError: nope is not defined',
+          },
+        },
+      });
+      expect(thrown.level, ConsoleLevel.error);
+      expect(thrown.text, 'ReferenceError: nope is not defined');
     });
   });
 

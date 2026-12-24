@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:webview_cef/webview_cef.dart';
 
 import 'browser_engine.dart';
+import 'cdp_console.dart';
 
 /// [BrowserEngine] backed by CEF through the `webview_cef` plugin
 /// (Alloy style, off-screen rendering). Extensions run, but the chrome.tabs
@@ -18,8 +19,16 @@ class CefEngine implements BrowserEngine {
   final String? cachePath;
 
   @override
-  Future<void> initialize() =>
-      WebviewManager().initialize(cachePath: cachePath);
+  Future<void> initialize({bool cancelAllEcho = false}) =>
+      WebviewManager().initialize(
+        cachePath: cachePath,
+        cancelAllEcho: cancelAllEcho && canCancelAllEcho,
+      );
+
+  /// Chromium can use the computer's whole sound as the echo canceller's
+  /// reference where Windows has process loopback (Windows 11).
+  @override
+  bool get canCancelAllEcho => defaultTargetPlatform == TargetPlatform.windows;
 
   @override
   Stream<DownloadEvent> get downloads => WebviewManager().downloadEvents.map(
@@ -140,6 +149,117 @@ class _CefExtensionHost implements ExtensionHost {
   @override
   Future<void> unload(String id) =>
       WebviewManager().devTools('Extensions.uninstall', {'id': id});
+
+  @override
+  Future<ExtensionConsole?> inspectBackground(String id) async {
+    final manager = WebviewManager();
+    final targets =
+        ((await manager.devTools('Target.getTargets'))['targetInfos']
+                    as List? ??
+                const [])
+            .whereType<Map>()
+            .where((t) => '${t['url']}'.startsWith('chrome-extension://$id/'));
+    final target =
+        targets.where((t) => t['type'] == 'service_worker').firstOrNull ??
+        targets.where((t) => t['type'] == 'background_page').firstOrNull;
+    if (target == null) return null;
+    final attached = await manager.devTools('Target.attachToTarget', {
+      'targetId': target['targetId'],
+      'flatten': true,
+    });
+    final console = _CefExtensionConsole(
+      manager,
+      attached['sessionId'] as String,
+      '${target['url']}',
+    );
+    await console._start();
+    return console;
+  }
+}
+
+/// A DevTools session on an extension's background, over the private pipe.
+class _CefExtensionConsole implements ExtensionConsole {
+  _CefExtensionConsole(this._manager, this._session, this.url) {
+    _events = _manager.devToolsEvents.listen(_onEvent);
+  }
+
+  final WebviewManager _manager;
+  final String _session;
+  late final StreamSubscription<Map<String, dynamic>> _events;
+  // Not a broadcast stream: what the engine replays while the console is
+  // being opened waits here for the listener.
+  final _entries = StreamController<ConsoleEntry>();
+  final _done = Completer<void>();
+
+  @override
+  final String url;
+
+  @override
+  Stream<ConsoleEntry> get entries => _entries.stream;
+
+  @override
+  Future<void> get done => _done.future;
+
+  /// The engine answers Runtime.enable with what the console already holds.
+  Future<void> _start() async {
+    try {
+      await _manager.devTools('Runtime.enable', const {}, _session);
+      await _manager.devTools('Log.enable', const {}, _session);
+    } on DevToolsException {
+      _finish(); // it stopped meanwhile
+    }
+  }
+
+  void _onEvent(Map<String, dynamic> event) {
+    final params = Map<String, dynamic>.from(
+      event['params'] as Map? ?? const {},
+    );
+    final method = event['method'] as String;
+    if (method == 'Target.detachedFromTarget') {
+      if (params['sessionId'] == _session) _finish();
+      return;
+    }
+    if (event['sessionId'] != _session) return;
+    final entry = consoleEntryOf(method, params);
+    if (entry != null && !_entries.isClosed) _entries.add(entry);
+  }
+
+  @override
+  Future<ConsoleEntry> evaluate(String expression) async {
+    try {
+      return evaluationEntryOf(
+        await _manager.devTools('Runtime.evaluate', {
+          'expression': expression,
+          'replMode': true,
+          'awaitPromise': true,
+          'generatePreview': true,
+          'includeCommandLineAPI': true,
+        }, _session),
+      );
+    } on DevToolsException catch (e) {
+      return ConsoleEntry(ConsoleLevel.error, e.message);
+    }
+  }
+
+  void _finish() {
+    if (_done.isCompleted) return;
+    _done.complete();
+    _events.cancel();
+    _entries.close();
+  }
+
+  @override
+  Future<void> close() async {
+    if (_done.isCompleted) return;
+    _finish();
+    try {
+      await _manager.devTools('Target.detachFromTarget', {
+        'sessionId': _session,
+      });
+    } on DevToolsException {
+      // Already gone.
+    }
+  }
 }
 
 class CefBrowserView implements BrowserView {

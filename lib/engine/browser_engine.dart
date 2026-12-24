@@ -371,7 +371,14 @@ abstract class BrowserEngine {
   /// return an empty stream.
   Stream<DownloadEvent> get downloads;
 
-  Future<void> initialize();
+  /// Starts the engine. [cancelAllEcho] (see [canCancelAllEcho]): echo
+  /// cancellation removes everything the computer plays from the
+  /// microphone, not only this browser's own sound.
+  Future<void> initialize({bool cancelAllEcho = false});
+
+  /// True when [initialize]'s cancelAllEcho has an effect on this system.
+  bool get canCancelAllEcho;
+
   BrowserView createView({required String initialUrl, bool incognito = false});
   Future<void> shutdown();
 
@@ -399,4 +406,51 @@ abstract class ExtensionHost {
   /// Removes extension [id] from the running engine, deleting the data it
   /// stored.
   Future<void> unload(String id);
+
+  /// Opens a console on extension [id]'s background (its service worker or
+  /// background page), for developers. Null when it has none running: a
+  /// service worker stops when idle and starts again with its next event.
+  Future<ExtensionConsole?> inspectBackground(String id);
+}
+
+/// A JavaScript console attached to an extension's background context.
+abstract class ExtensionConsole {
+  /// The script or page it is attached to.
+  String get url;
+
+  /// What the extension logs and the errors it throws, starting with what
+  /// the engine still remembers from before the console opened. For one
+  /// listener; nothing is lost before it listens.
+  Stream<ConsoleEntry> get entries;
+
+  /// Runs [expression] there and returns what it evaluated to (or the
+  /// error it threw).
+  Future<ConsoleEntry> evaluate(String expression);
+
+  /// Completes when the background stopped or the console was closed.
+  Future<void> get done;
+
+  Future<void> close();
+}
+
+enum ConsoleLevel {
+  log,
+  info,
+  warning,
+  error,
+
+  /// What the developer typed, and what it evaluated to.
+  input,
+  result,
+}
+
+/// One line of an [ExtensionConsole].
+class ConsoleEntry {
+  const ConsoleEntry(this.level, this.text, {this.source = ''});
+
+  final ConsoleLevel level;
+  final String text;
+
+  /// Where it came from (`background.js:12`), when known.
+  final String source;
 }

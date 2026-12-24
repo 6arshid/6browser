@@ -1,0 +1,30 @@
+6browser: let CefAudioHandler listen to a tab without silencing it.
+
+CEF's audio handler was made for apps that play the sound themselves (OBS),
+so Chromium mutes the tab while it is tapped. 6browser taps every tab to add
+the other tabs' sound to a screen share with audio (webview_handler.cc,
+GetAudioHandler), and the tabs must keep playing.
+
+For CEF branch 7827, commit 2f1bfd8 (Chromium 149.0.7827.156). Apply in the
+CEF checkout (E:\cef_build\cg\chromium\src\cef) before building:
+
+    git apply unmuted_audio_tap.patch
+
+then put an empty file UNMUTED_AUDIO_TAP.txt in the root of the finished
+distribution (next to Release/ and Resources/): the plugin's build looks for
+it and turns the tap on. See docs/ENGINE.md.
+
+diff --git a/libcef/browser/audio_loopback_stream_creator.cc b/libcef/browser/audio_loopback_stream_creator.cc
+--- a/libcef/browser/audio_loopback_stream_creator.cc
++++ b/libcef/browser/audio_loopback_stream_creator.cc
+@@ -67,7 +67,9 @@ void CreateLoopbackStreamHelper(
+         client_remote) {
+   DCHECK_CURRENTLY_ON(content::BrowserThread::IO);
+
+-  const bool mute_source = true;
++  // 6browser: the tab goes on playing; the handler only gets a copy (for
++  // screen shares that include the sound of the other tabs).
++  const bool mute_source = false;
+   factory->CreateLoopbackStream(-1, -1, loopback_source, params, total_segments,
+                                 mute_source, std::move(client_remote));
+ }

@@ -1,6 +1,7 @@
 import 'package:browser6/data/database.dart';
 import 'package:browser6/data/providers.dart';
 import 'package:browser6/engine/browser_engine.dart';
+import 'package:browser6/features/settings/app_settings.dart';
 import 'package:browser6/features/tabs/tabs_controller.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -24,6 +25,32 @@ void main() {
     );
     addTearDown(c.dispose);
     await ctl().start();
+  });
+
+  group('echo cancellation at start', () {
+    Future<FakeEngine> startWith(String? stored) async {
+      final engine = FakeEngine();
+      final db = AppDatabase.inMemory();
+      if (stored != null) await db.setSetting(echoCancellationKey, stored);
+      final c = ProviderContainer(
+        overrides: [
+          engineProvider.overrideWithValue(engine),
+          databaseProvider.overrideWithValue(db),
+        ],
+      );
+      addTearDown(c.dispose);
+      await c.read(tabsProvider.notifier).start();
+      return engine;
+    }
+
+    test('all sound is cancelled by default', () async {
+      expect((await startWith(null)).cancelAllEcho, isTrue);
+      expect((await startWith('all')).cancelAllEcho, isTrue);
+    });
+
+    test('the engine is started without it when turned off', () async {
+      expect((await startWith('browser')).cancelAllEcho, isFalse);
+    });
   });
 
   group('history recording', () {

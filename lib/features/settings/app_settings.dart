@@ -23,6 +23,12 @@ const searchEngines = [
 /// The New Tab page (see `newTabUrl`) unless the user picks another page.
 const defaultHomeUrl = 'about:blank';
 
+/// Setting key of [AppSettings.extensionDeveloperMode].
+const extensionDeveloperModeKey = 'extensionsDeveloperMode';
+
+/// Setting key of [AppSettings.cancelAllEcho]; "browser" turns it off.
+const echoCancellationKey = 'echoCancellation';
+
 /// User settings, persisted as string key/values in the database.
 class AppSettings {
   const AppSettings({
@@ -36,6 +42,8 @@ class AppSettings {
     this.fillPasswords = true,
     this.voiceLanguage = VoiceLanguage.english,
     this.voiceModel = WhisperModel.standard,
+    this.cancelAllEcho = true,
+    this.extensionDeveloperMode = false,
   });
 
   final ThemeMode themeMode;
@@ -64,6 +72,15 @@ class AppSettings {
   /// Speech model for voice commands on Windows.
   final WhisperModel voiceModel;
 
+  /// In calls, keep everything the computer plays out of the microphone
+  /// (other programs and shared system audio too), not only the call's own
+  /// sound. Costs a little microphone delay; read when the engine starts.
+  final bool cancelAllEcho;
+
+  /// The Extensions page shows the tools for people who write extensions:
+  /// load unpacked, reload, background console.
+  final bool extensionDeveloperMode;
+
   static const defaults = AppSettings();
 
   factory AppSettings.fromMap(Map<String, String> m) => AppSettings(
@@ -90,7 +107,12 @@ class AppSettings {
         VoiceLanguage.byCode(m['voiceLanguage']) ??
         VoiceLanguage.fromLocales(PlatformDispatcher.instance.locales),
     voiceModel: WhisperModel.fromName(m['voiceModel']),
+    cancelAllEcho: cancelAllEchoOf(m[echoCancellationKey]),
+    extensionDeveloperMode: m[extensionDeveloperModeKey] == 'true',
   );
+
+  /// [cancelAllEcho] for the stored [value] of [echoCancellationKey].
+  static bool cancelAllEchoOf(String? value) => value != 'browser';
 }
 
 final _settingsStream = StreamProvider<AppSettings>(

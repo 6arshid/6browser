@@ -1,0 +1,274 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>echo probe</title>
+<body>
+<script>
+// Measures, in dBFS, how much of a sound played on this computer comes back
+// through the microphone with and without echo cancellation, and what a
+// screen share's audio track carries. Driven by probe.mjs.
+const query = new URLSearchParams(location.search);
+const scenario = query.get('scenario') || 'page-webaudio';
+const flag = (name) => query.get(name) === '1';
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+const send = (path, body) => fetch(path, {method: 'POST', body: JSON.stringify(body || {})});
+const log = (text) => send('/log', {text});
+
+// "ec=all" asks for the mode that also cancels other programs' sound.
+const openMic = (on) => navigator.mediaDevices.getUserMedia({audio: {
+  echoCancellation: on ? (query.get('ec') || true) : false,
+  noiseSuppression: on && flag('ns'),
+  autoGainControl: on && flag('agc'),
+}});
+
+// "tone=3000" makes the stimulus a quiet sine of that many Hz instead of
+// noise, and every meter also reports the power at that frequency alone
+// ("<name>Tone"): it is found among whatever else the computer is playing.
+// 3000 Hz is the centre of a bin of the meter's 2048-sample blocks.
+const toneHz = Number(query.get('tone') || 0);
+const toneLevel = Number(query.get('level') || 0.05);
+
+// Mean power of a stream, read in windows.
+function meter(context, stream, name) {
+  const source = context.createMediaStreamSource(stream);
+  const node = context.createScriptProcessor(2048, 1, 1);
+  const m = {name, sum: 0, count: 0, tone: 0, blocks: 0, series: []};
+  const turn = 2 * Math.cos(2 * Math.PI * toneHz / context.sampleRate);
+  node.onaudioprocess = (event) => {
+    const data = event.inputBuffer.getChannelData(0);
+    let sum = 0;
+    let s1 = 0;
+    let s2 = 0;
+    for (let i = 0; i < data.length; i++) {
+      sum += data[i] * data[i];
+      const s0 = data[i] + turn * s1 - s2;  // Goertzel
+      s2 = s1;
+      s1 = s0;
+    }
+    m.sum += sum;
+    m.count += data.length;
+    // The mean square of a sine with this much energy in the bin.
+    m.tone += 2 * (s1 * s1 + s2 * s2 - turn * s1 * s2) / (data.length * data.length);
+    m.blocks++;
+  };
+  const mute = context.createGain();
+  mute.gain.value = 0;
+  source.connect(node);
+  node.connect(mute);
+  mute.connect(context.destination);
+  m.take = () => {
+    const db = m.count ? 10 * Math.log10(m.sum / m.count + 1e-12) : -120;
+    m.sum = 0;
+    m.count = 0;
+    return Math.round(db * 10) / 10;
+  };
+  m.takeTone = () => {
+    const db = m.blocks ? 10 * Math.log10(m.tone / m.blocks + 1e-12) : -120;
+    m.tone = 0;
+    m.blocks = 0;
+    return Math.round(db * 10) / 10;
+  };
+  return m;
+}
+
+// How many milliseconds the processed microphone lags the unprocessed one:
+// the lag at which the two recordings of the room match best.
+async function lagOf(context, raw, cancelled) {
+  const merger = context.createChannelMerger(2);
+  context.createMediaStreamSource(raw).connect(merger, 0, 0);
+  context.createMediaStreamSource(cancelled).connect(merger, 0, 1);
+  const node = context.createScriptProcessor(4096, 2, 1);
+  const step = 12;  // 4 kHz is plenty
+  const a = [];
+  const b = [];
+  node.onaudioprocess = (event) => {
+    const x = event.inputBuffer.getChannelData(0);
+    const y = event.inputBuffer.getChannelData(1);
+    for (let i = 0; i < x.length; i += step) { a.push(x[i]); b.push(y[i]); }
+  };
+  const mute = context.createGain();
+  mute.gain.value = 0;
+  merger.connect(node);
+  node.connect(mute);
+  mute.connect(context.destination);
+  await wait(4000);
+  node.onaudioprocess = null;
+  merger.disconnect();
+  const rate = context.sampleRate / step;
+  const reach = Math.round(rate * 0.5);
+  let best = 0;
+  let bestLag = 0;
+  let energy = 0;
+  for (let i = reach; i < a.length - reach; i++) energy += a[i] * a[i];
+  for (let lag = -reach; lag <= reach; lag++) {
+    let sum = 0;
+    for (let i = reach; i < a.length - reach; i++) sum += a[i] * b[i + lag];
+    if (Math.abs(sum) > Math.abs(best)) { best = sum; bestLag = lag; }
+  }
+  return {ms: Math.round(bestLag / rate * 1000), match: Math.round(Math.abs(best) / (energy || 1) * 100) / 100};
+}
+
+async function noise(context) {
+  if (toneHz) {
+    // One second: a whole number of cycles, so it loops without a click.
+    const buffer = context.createBuffer(1, context.sampleRate, context.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < data.length; i++) {
+      data[i] = toneLevel * Math.sin(2 * Math.PI * toneHz * i / context.sampleRate);
+    }
+    return buffer;
+  }
+  const response = await fetch('/noise.wav');
+  return context.decodeAudioData(await response.arrayBuffer());
+}
+
+// "sink=<part of its name>" plays the stimulus on that output instead of the
+// default one (e.g. the speakers while headphones are plugged in).
+async function sinkId() {
+  const wanted = query.get('sink');
+  if (!wanted) return '';
+  const outputs = (await navigator.mediaDevices.enumerateDevices()).filter((d) =>
+      d.kind === 'audiooutput' && d.deviceId !== 'default' && d.deviceId !== 'communications');
+  const found = outputs.find((d) => d.label.includes(wanted));
+  if (!found) throw new Error(`no output named ${wanted}: ${outputs.map((d) => d.label).join(' | ')}`);
+  return found.deviceId;
+}
+
+// The stimulus as this page's own sound.
+async function playWebAudio(buffer) {
+  const sink = await sinkId();
+  const context = new AudioContext(sink ? {sinkId: sink} : {});
+  await context.resume();
+  const source = context.createBufferSource();
+  source.buffer = buffer;
+  source.loop = true;
+  source.connect(context.destination);
+  source.start();
+  return () => context.close();
+}
+
+// The stimulus the way a call plays the other people: received over a peer
+// connection and played by an <audio> element.
+async function playWebRtc(context, buffer) {
+  const destination = context.createMediaStreamDestination();
+  const source = context.createBufferSource();
+  source.buffer = buffer;
+  source.loop = true;
+  source.connect(destination);
+  const a = new RTCPeerConnection();
+  const b = new RTCPeerConnection();
+  a.onicecandidate = (e) => e.candidate && b.addIceCandidate(e.candidate);
+  b.onicecandidate = (e) => e.candidate && a.addIceCandidate(e.candidate);
+  const received = new Promise((r) => { b.ontrack = (e) => r(new MediaStream([e.track])); });
+  for (const track of destination.stream.getTracks()) a.addTrack(track, destination.stream);
+  await a.setLocalDescription(await a.createOffer());
+  await b.setRemoteDescription(a.localDescription);
+  await b.setLocalDescription(await b.createAnswer());
+  await a.setRemoteDescription(b.localDescription);
+  const element = new Audio();
+  const sink = await sinkId();
+  if (sink) await element.setSinkId(sink);
+  element.srcObject = await received;
+  await element.play();
+  await wait(1000);
+  return {start: () => source.start(), stop: () => { source.stop(); element.pause(); a.close(); b.close(); }};
+}
+
+// Only plays the stimulus: the "other program" of the external scenarios.
+async function player() {
+  (await navigator.mediaDevices.getUserMedia({audio: true})).getTracks().forEach((t) => t.stop());
+  const context = new AudioContext();
+  await playWebAudio(await noise(context));
+}
+
+// Another tab of the app: plays the stimulus while the orchestrator says so.
+async function tabPlayer() {
+  const buffer = await noise(new AudioContext());
+  let stop;
+  for (;;) {
+    const playing = await (await fetch('/tab/state')).text() === 'play';
+    if (playing && !stop) stop = await playWebAudio(buffer);
+    if (!playing && stop) { await stop(); stop = null; }
+    await wait(150);
+  }
+}
+
+// What Google Meet passes for "share with audio" (read from a real call).
+const meetOptions = () => ({
+  audio: {autoGainControl: false, echoCancellation: false, noiseSuppression: false,
+    suppressLocalAudioPlayback: false, restrictOwnAudio: true},
+  video: {frameRate: {ideal: 30}, width: {max: 3840}, height: {max: 2160}},
+  systemAudio: 'include', windowAudio: 'system', selfBrowserSurface: 'exclude',
+  surfaceSwitching: 'include',
+});
+
+async function run() {
+  if (scenario === 'player') return player();
+  if (scenario === 'tabplayer') return tabPlayer();
+  const result = {scenario, query: location.search, userAgent: navigator.userAgent};
+  const context = new AudioContext({sampleRate: 48000});
+  await context.resume();
+  const meters = [];
+  let share;
+  const startShare = async () => {
+    share = await navigator.mediaDevices.getDisplayMedia(
+        flag('meet') ? meetOptions() : {video: true, audio: true});
+    const audio = share.getAudioTracks()[0];
+    result.shareAudio = !!audio;
+    if (audio) meters.push(meter(context, new MediaStream([audio]), 'share'));
+  };
+  // "sharefirst": the share starts before this page has used any audio.
+  if (scenario.startsWith('share') && flag('sharefirst')) await startShare();
+  if (!flag('nomic')) {
+    const raw = await openMic(false);
+    const cancelled = await openMic(true);
+    result.micLabel = raw.getAudioTracks()[0].label;
+    result.cancelledSettings = cancelled.getAudioTracks()[0].getSettings();
+    if (query.get('apply')) {
+      try {
+        await cancelled.getAudioTracks()[0].applyConstraints({echoCancellation: query.get('apply')});
+        result.applied = cancelled.getAudioTracks()[0].getSettings().echoCancellation;
+      } catch (e) {
+        result.applied = `${e.name}: ${e.message}`;
+      }
+    }
+    if (flag('lag')) result.lag = await lagOf(context, raw, cancelled);
+    meters.push(meter(context, raw, 'raw'), meter(context, cancelled, 'aec'));
+  }
+  if (scenario.startsWith('share') && !share) await startShare();
+
+  const buffer = await noise(context);
+  const kind = scenario.replace('share-', '');
+  let rtc;
+  if (kind === 'page-webrtc') rtc = await playWebRtc(context, buffer);
+
+  const windows = async (count, into) => {
+    for (let i = 0; i < count; i++) {
+      await wait(500);
+      for (const m of meters) {
+        (into[m.name] ||= []).push(m.take());
+        if (toneHz) (into[`${m.name}Tone`] ||= []).push(m.takeTone());
+      }
+    }
+  };
+  await wait(2000);
+  for (const m of meters) { m.take(); m.takeTone(); }
+  result.before = {};
+  await windows(4, result.before);
+
+  let stop = () => {};
+  if (kind === 'page-webaudio') stop = await playWebAudio(buffer);
+  else if (kind === 'page-webrtc') { rtc.start(); stop = rtc.stop; }
+  else if (kind === 'external') { await send('/play/start'); stop = () => send('/play/stop'); }
+  else if (kind === 'tab') { await send('/tab/start'); stop = () => send('/tab/stop'); }
+  result.during = {};
+  await windows(Number(query.get('seconds') || 12) * 2, result.during);
+  await stop();
+  await wait(700);
+  for (const m of meters) { m.take(); m.takeTone(); }
+  result.after = {};
+  await windows(4, result.after);
+  await send('/report', result);
+}
+
+run().catch((e) => send('/report', {scenario, error: `${e.name}: ${e.message}`}));
+</script>

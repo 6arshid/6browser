@@ -1,0 +1,437 @@
+diff --git a/third_party/webview_cef/common/system_audio_win.cc b/third_party/webview_cef/common/system_audio_win.cc
+index 31a626f..fe74249 100644
+--- a/third_party/webview_cef/common/system_audio_win.cc
++++ b/third_party/webview_cef/common/system_audio_win.cc
+@@ -7,11 +7,18 @@
+ #include <audioclient.h>
+ #include <audioclientactivationparams.h>
+ #include <mmdeviceapi.h>
++#include <mmsystem.h>
+ #include <wrl/client.h>
+ #include <wrl/implements.h>
+ 
++#include <algorithm>
+ #include <atomic>
++#include <chrono>
++#include <mutex>
+ #include <thread>
++#include <unordered_map>
++
++#pragma comment(lib, "winmm.lib")
+ 
+ using Microsoft::WRL::ComPtr;
+ 
+@@ -19,6 +26,56 @@ namespace {
+ 
+ constexpr UINT32 kChunkFrames = SystemAudioCapture::kSampleRate / 50;  // 20 ms
+ constexpr REFERENCE_TIME kBufferDuration = 2000000;                    // 200 ms
++constexpr int kChannels = SystemAudioCapture::kChannels;
++
++// A source is mixed once this much of it has arrived, so that packets
++// coming a little late do not leave holes; more than kMostFrames waiting
++// means its clock runs ahead of ours, and the oldest sound is dropped.
++constexpr size_t kLeadFrames = SystemAudioCapture::kSampleRate * 60 / 1000;
++constexpr size_t kMostFrames = SystemAudioCapture::kSampleRate / 2;
++
++// One source's sound waiting to be mixed: interleaved stereo.
++class Fifo {
++public:
++    float* Grow(size_t frames) {
++        if (read_ > 0 && read_ * 2 >= data_.size()) {
++            data_.erase(data_.begin(), data_.begin() + read_);
++            read_ = 0;
++        }
++        data_.resize(data_.size() + frames * kChannels);
++        return data_.data() + data_.size() - frames * kChannels;
++    }
++
++    void Trim() {
++        const size_t waiting = (data_.size() - read_) / kChannels;
++        if (waiting > kMostFrames) read_ += (waiting - kLeadFrames) * kChannels;
++    }
++
++    // Adds the next |frames| frames to |mix|. False when it had none: the
++    // source is silent or gone.
++    bool MixInto(float* mix, size_t frames) {
++        const size_t waiting = (data_.size() - read_) / kChannels;
++        if (!flowing_) {
++            if (waiting < kLeadFrames) return false;
++            flowing_ = true;
++        }
++        const size_t count = (std::min)(frames, waiting);
++        const float* from = data_.data() + read_;
++        for (size_t i = 0; i < count * kChannels; i++) mix[i] += from[i];
++        read_ += count * kChannels;
++        if (count < frames) flowing_ = false;
++        if (read_ == data_.size()) {
++            data_.clear();
++            read_ = 0;
++        }
++        return count > 0;
++    }
++
++private:
++    std::vector<float> data_;
++    size_t read_ = 0;
++    bool flowing_ = false;
++};
+ 
+ // Process loopback arrived in Windows 10 build 20348.
+ constexpr DWORD kFirstSupportedBuild = 20348;
+@@ -86,9 +143,36 @@ struct SystemAudioCapture::Impl {
+     std::thread thread;
+     HANDLE stop = nullptr;
+ 
++    // The other programs' sound; capture thread only.
++    Fifo system;
++    // What AddSound brought, by source.
++    std::mutex mutex;
++    std::unordered_map<int, Fifo> added;
++
+     void Run(HANDLE started, std::atomic<bool>* ok);
++    void Mix(size_t frames);
+ };
+ 
++// Sends the next |frames| frames of everything that is playing; nothing
++// while all is silent.
++void SystemAudioCapture::Impl::Mix(size_t frames) {
++    std::vector<float> mix(frames * kChannels, 0.0f);
++    bool any = system.MixInto(mix.data(), frames);
++    {
++        std::lock_guard<std::mutex> lock(mutex);
++        for (auto& source : added) {
++            if (source.second.MixInto(mix.data(), frames)) any = true;
++        }
++    }
++    if (!any) return;
++    std::vector<int16_t> pcm(mix.size());
++    for (size_t i = 0; i < mix.size(); i++) {
++        const float sample = mix[i] > 1.0f ? 1.0f : (mix[i] < -1.0f ? -1.0f : mix[i]);
++        pcm[i] = static_cast<int16_t>(sample * 32767.0f);
++    }
++    sink(std::move(pcm));
++}
++
+ void SystemAudioCapture::Impl::Run(HANDLE started, std::atomic<bool>* ok) {
+     const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+@@ -146,11 +230,14 @@ void SystemAudioCapture::Impl::Run(HANDLE started, std::atomic<bool>* ok) {
+     SetEvent(started);
+ 
+     if (good) {
+-        const size_t chunk_samples = size_t(kChunkFrames) * kChannels;
+-        std::vector<int16_t> chunk;
+-        chunk.reserve(chunk_samples * 2);
++        // The mix follows the clock, not the capture: Windows delivers
++        // nothing while the other programs are silent, and a tab may be
++        // playing then.
++        timeBeginPeriod(1);
++        const auto begin = std::chrono::steady_clock::now();
++        uint64_t sent = 0;
+         HANDLE waits[2] = {stop, ready};
+-        while (WaitForMultipleObjects(2, waits, FALSE, INFINITE) == WAIT_OBJECT_0 + 1) {
++        while (WaitForMultipleObjects(2, waits, FALSE, 10) != WAIT_OBJECT_0) {
+             UINT32 packet = 0;
+             while (SUCCEEDED(capture->GetNextPacketSize(&packet)) && packet > 0) {
+                 BYTE* data = nullptr;
+@@ -158,20 +245,24 @@ void SystemAudioCapture::Impl::Run(HANDLE started, std::atomic<bool>* ok) {
+                 DWORD flags = 0;
+                 if (FAILED(capture->GetBuffer(&data, &frames, &flags, nullptr, nullptr))) break;
+                 const size_t samples = size_t(frames) * kChannels;
++                float* to = system.Grow(frames);
+                 if ((flags & AUDCLNT_BUFFERFLAGS_SILENT) || !data) {
+-                    chunk.insert(chunk.end(), samples, 0);
++                    std::fill(to, to + samples, 0.0f);
+                 } else {
+                     const auto* pcm = reinterpret_cast<const int16_t*>(data);
+-                    chunk.insert(chunk.end(), pcm, pcm + samples);
++                    for (size_t i = 0; i < samples; i++) to[i] = pcm[i] / 32768.0f;
+                 }
+                 capture->ReleaseBuffer(frames);
+-                if (chunk.size() >= chunk_samples) {
+-                    sink(std::move(chunk));
+-                    chunk = std::vector<int16_t>();
+-                    chunk.reserve(chunk_samples * 2);
+-                }
+             }
++            system.Trim();
++            const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
++                std::chrono::steady_clock::now() - begin).count();
++            const uint64_t due = uint64_t(elapsed) * kSampleRate / 1000000;
++            // After a stall (the computer slept), carry on from now.
++            if (due > sent + kSampleRate) sent = due - kChunkFrames;
++            for (; sent + kChunkFrames <= due; sent += kChunkFrames) Mix(kChunkFrames);
+         }
++        timeEndPeriod(1);
+         client->Stop();
+     }
+     capture.Reset();
+@@ -220,6 +311,26 @@ void SystemAudioCapture::Stop() {
+     }
+ }
+ 
++void SystemAudioCapture::AddSound(int source, const float* const* planes, int channels,
++                                  int frames) {
++    if (!planes || channels < 1 || frames < 1) return;
++    const float* left = planes[0];
++    const float* right = channels > 1 ? planes[1] : planes[0];
++    std::lock_guard<std::mutex> lock(impl_->mutex);
++    Fifo& fifo = impl_->added[source];
++    float* to = fifo.Grow(size_t(frames));
++    for (int i = 0; i < frames; i++) {
++        *to++ = left[i];
++        *to++ = right[i];
++    }
++    fifo.Trim();
++}
++
++void SystemAudioCapture::RemoveSound(int source) {
++    std::lock_guard<std::mutex> lock(impl_->mutex);
++    impl_->added.erase(source);
++}
++
+ #else  // !_WIN32
+ 
+ struct SystemAudioCapture::Impl {};
+@@ -229,5 +340,7 @@ SystemAudioCapture::SystemAudioCapture(Sink) : impl_(std::make_unique<Impl>()) {
+ SystemAudioCapture::~SystemAudioCapture() = default;
+ bool SystemAudioCapture::Start() { return false; }
+ void SystemAudioCapture::Stop() {}
++void SystemAudioCapture::AddSound(int, const float* const*, int, int) {}
++void SystemAudioCapture::RemoveSound(int) {}
+ 
+ #endif  // _WIN32
+diff --git a/third_party/webview_cef/common/system_audio_win.h b/third_party/webview_cef/common/system_audio_win.h
+index 1b121f8..c8839a7 100644
+--- a/third_party/webview_cef/common/system_audio_win.h
++++ b/third_party/webview_cef/common/system_audio_win.h
+@@ -12,6 +12,11 @@
+ // a screen in a call therefore does not send the other people's voices back
+ // to them. CEF's own desktop audio is a plain "loopback" that includes them.
+ //
++// The browser's other tabs are left out with the rest of the process tree,
++// so their sound is added back with AddSound (the owner taps it per tab):
++// what is shared is the computer's sound minus the sharing tab's own, as
++// Chrome's restrictOwnAudio.
++//
+ // Uses Windows process loopback (Windows 10 build 20348 / Windows 11 and
+ // later); IsSupported() is false elsewhere and on other platforms.
+ class SystemAudioCapture {
+@@ -35,6 +40,12 @@ public:
+     bool Start();
+     void Stop();
+ 
++    // Mixes in |frames| frames of float PCM at kSampleRate, one plane per
++    // channel, from |source| (any id, one per stream). Any thread.
++    void AddSound(int source, const float* const* planes, int channels, int frames);
++    // |source| ended.
++    void RemoveSound(int source);
++
+ private:
+     struct Impl;
+     std::unique_ptr<Impl> impl_;
+diff --git a/third_party/webview_cef/common/webview_handler.cc b/third_party/webview_cef/common/webview_handler.cc
+index 9d6242c..82d1eb6 100644
+--- a/third_party/webview_cef/common/webview_handler.cc
++++ b/third_party/webview_cef/common/webview_handler.cc
+@@ -57,7 +57,7 @@ WebviewHandler::~WebviewHandler() {
+ struct WebviewHandler::AudioSession {
+     int id = 0;
+     std::string frameId;
+-    std::unique_ptr<SystemAudioCapture> capture;
++    std::shared_ptr<SystemAudioCapture> capture;
+ };
+ 
+ namespace {
+@@ -327,7 +327,7 @@ void WebviewHandler::startSystemAudio(CefRefPtr<CefBrowser> browser, CefRefPtr<C
+     session->frameId = frameId;
+     CefRefPtr<WebviewHandler> self(this);
+     const int sessionId = session->id;
+-    session->capture = std::make_unique<SystemAudioCapture>(
++    session->capture = std::make_shared<SystemAudioCapture>(
+         [self, browserId, sessionId](std::vector<int16_t> pcm) {
+             CefPostTask(TID_UI, base::BindOnce(
+                 [](CefRefPtr<WebviewHandler> handler, int browser_id, int session_id,
+@@ -338,6 +338,10 @@ void WebviewHandler::startSystemAudio(CefRefPtr<CefBrowser> browser, CefRefPtr<C
+         });
+     if (!session->capture->Start()) return;
+     audio_sessions_[browserId] = session;
++    // From now on the other tabs' sound is mixed in (OnAudioStreamPacket).
++    std::lock_guard<std::mutex> lock(audio_taps_mutex_);
++    audio_taps_[browserId] = session->capture;
++    audio_tap_count_ = int(audio_taps_.size());
+ }
+ 
+ void WebviewHandler::sendAudioChunk(int browserId, int sessionId, std::vector<int16_t> pcm) {
+@@ -363,9 +367,88 @@ void WebviewHandler::stopSystemAudio(int browserId) {
+     if (session == audio_sessions_.end()) return;
+     auto stopping = session->second;
+     audio_sessions_.erase(session);
++    {
++        std::lock_guard<std::mutex> lock(audio_taps_mutex_);
++        audio_taps_.erase(browserId);
++        audio_tap_count_ = int(audio_taps_.size());
++    }
+     if (stopping->capture) stopping->capture->Stop();
+ }
+ 
++// ---- 6browser patch: the tabs' own sound for screen shares ----
++// Windows' process loopback leaves out this whole browser, or the people in
++// a call would hear themselves in the shared sound. That also silences a
++// video playing in another tab, the most common thing to share. So the
++// sound of every tab but the sharing one is added back: the computer's
++// sound minus the sharing tab's own, which is what Meet asks Chrome for
++// (restrictOwnAudio).
++//
++// Stock CEF silences a tab while its sound is tapped (mute_source in
++// libcef/browser/audio_loopback_stream_creator.cc; measured: the tab is
++// heard for a moment, then only the tap gets it). So the tap is used only
++// with an engine built with tool/cef_patches/unmuted_audio_tap.patch, which
++// says so with a file the build looks for (CEF_UNMUTED_AUDIO_TAP). Without
++// it the other tabs stay out of a share, and everything plays as usual.
++
++CefRefPtr<CefAudioHandler> WebviewHandler::GetAudioHandler() {
++#if defined(CEF_UNMUTED_AUDIO_TAP)
++    return SystemAudioCapture::IsSupported() ? this : nullptr;
++#else
++    return nullptr;
++#endif
++}
++
++bool WebviewHandler::GetAudioParameters(CefRefPtr<CefBrowser> browser, CefAudioParameters& params) {
++    // Not popups: a Document Picture-in-Picture window belongs to the tab
++    // that opened it, which may be the one sharing.
++    if (browser->IsPopup()) return false;
++    params.channel_layout = CEF_CHANNEL_LAYOUT_STEREO;
++    params.sample_rate = SystemAudioCapture::kSampleRate;
++    params.frames_per_buffer = SystemAudioCapture::kSampleRate / 100;
++    return true;
++}
++
++void WebviewHandler::OnAudioStreamStarted(CefRefPtr<CefBrowser> browser,
++                                          const CefAudioParameters& params, int channels) {
++    std::lock_guard<std::mutex> lock(audio_taps_mutex_);
++    // Any other rate would play at the wrong speed; leave the tab out.
++    audio_tap_channels_[browser->GetIdentifier()] =
++        params.sample_rate == SystemAudioCapture::kSampleRate ? channels : 0;
++}
++
++void WebviewHandler::OnAudioStreamPacket(CefRefPtr<CefBrowser> browser, const float** data,
++                                         int frames, int64_t pts) {
++    if (audio_tap_count_.load(std::memory_order_relaxed) == 0) return;
++    const int browserId = browser->GetIdentifier();
++    std::vector<std::shared_ptr<SystemAudioCapture>> captures;
++    int channels = 0;
++    {
++        std::lock_guard<std::mutex> lock(audio_taps_mutex_);
++        auto found = audio_tap_channels_.find(browserId);
++        if (found != audio_tap_channels_.end()) channels = found->second;
++        for (const auto& tap : audio_taps_) {
++            if (tap.first != browserId) captures.push_back(tap.second);
++        }
++    }
++    if (channels < 1) return;
++    for (const auto& capture : captures) capture->AddSound(browserId, data, channels, frames);
++}
++
++void WebviewHandler::OnAudioStreamStopped(CefRefPtr<CefBrowser> browser) {
++    const int browserId = browser->GetIdentifier();
++    std::vector<std::shared_ptr<SystemAudioCapture>> captures;
++    {
++        std::lock_guard<std::mutex> lock(audio_taps_mutex_);
++        audio_tap_channels_.erase(browserId);
++        for (const auto& tap : audio_taps_) captures.push_back(tap.second);
++    }
++    for (const auto& capture : captures) capture->RemoveSound(browserId);
++}
++
++void WebviewHandler::OnAudioStreamError(CefRefPtr<CefBrowser> browser, const CefString& message) {
++    OnAudioStreamStopped(browser);
++}
++
+ void WebviewHandler::forgetBrowserRequests(int browserId) {
+     for (auto it = pending_permissions_.begin(); it != pending_permissions_.end();) {
+         if (it->second.browserId == browserId) it = pending_permissions_.erase(it);
+diff --git a/third_party/webview_cef/common/webview_handler.h b/third_party/webview_cef/common/webview_handler.h
+index 5cdcc5e..8e5b1b6 100644
+--- a/third_party/webview_cef/common/webview_handler.h
++++ b/third_party/webview_cef/common/webview_handler.h
+@@ -5,7 +5,9 @@
+ #ifndef CEF_TESTS_CEFSIMPLE_SIMPLE_HANDLER_H_
+ #define CEF_TESTS_CEFSIMPLE_SIMPLE_HANDLER_H_
+ 
++#include <atomic>
+ #include <chrono>
++#include <mutex>
+ #include "include/cef_client.h"
+ 
+ #include <functional>
+@@ -18,6 +20,8 @@
+ 
+ #include "webview_cookieVisitor.h"
+ 
++class SystemAudioCapture;
++
+ #define ColorUNDERLINE \
+   0xFF000000  // Black SkColor value for underline,
+               // same as Blink.
+@@ -82,6 +86,7 @@ public CefFindHandler,
+ public CefRequestHandler,
+ public CefKeyboardHandler,
+ public CefJSDialogHandler,
++public CefAudioHandler,
+ public CefRenderHandler{
+ public:
+     //Paint callback (software off-screen rendering)
+@@ -183,6 +188,19 @@ public:
+ 
+     // CefJSDialogHandler methods (6browser patch): the host draws the dialogs.
+     CefRefPtr<CefJSDialogHandler> GetJSDialogHandler() override { return this; }
++    // 6browser patch: with an engine that can tap a tab's sound without
++    // silencing it (CEF_UNMUTED_AUDIO_TAP), every tab is tapped, so a screen
++    // share with system audio can include the other tabs; see
++    // startSystemAudio. Chromium asks only when a tab starts to make sound,
++    // so the tap cannot wait for a share to begin.
++    CefRefPtr<CefAudioHandler> GetAudioHandler() override;
++    bool GetAudioParameters(CefRefPtr<CefBrowser> browser, CefAudioParameters& params) override;
++    void OnAudioStreamStarted(CefRefPtr<CefBrowser> browser, const CefAudioParameters& params,
++                              int channels) override;
++    void OnAudioStreamPacket(CefRefPtr<CefBrowser> browser, const float** data, int frames,
++                             int64_t pts) override;
++    void OnAudioStreamStopped(CefRefPtr<CefBrowser> browser) override;
++    void OnAudioStreamError(CefRefPtr<CefBrowser> browser, const CefString& message) override;
+     bool OnJSDialog(CefRefPtr<CefBrowser> browser,
+                     const CefString& origin_url,
+                     JSDialogType dialog_type,
+@@ -453,6 +471,12 @@ private:
+     void stopSystemAudio(int browserId);
+     void sendAudioChunk(int browserId, int sessionId, std::vector<int16_t> pcm);
+     int next_audio_session_ = 1;
++    // The running system audio captures by sharing tab, and each tab's
++    // channel count, for the audio threads (OnAudioStreamPacket).
++    std::mutex audio_taps_mutex_;
++    std::unordered_map<int, std::shared_ptr<SystemAudioCapture>> audio_taps_;
++    std::unordered_map<int, int> audio_tap_channels_;
++    std::atomic<int> audio_tap_count_{0};
+     void forgetBrowserRequests(int browserId);
+ 
+     struct PendingDialog {
+diff --git a/third_party/webview_cef/windows/CMakeLists.txt b/third_party/webview_cef/windows/CMakeLists.txt
+index bc3939d..47b5d83 100644
+--- a/third_party/webview_cef/windows/CMakeLists.txt
++++ b/third_party/webview_cef/windows/CMakeLists.txt
+@@ -77,6 +77,14 @@ apply_standard_settings(${PLUGIN_NAME})
+ # CEF headers transitively through the C API header).
+ target_compile_features(${PLUGIN_NAME} PUBLIC cxx_std_20)
+ 
++# 6browser patch: an engine built with tool/cef_patches/unmuted_audio_tap.patch
++# carries this file. Stock CEF silences every tab whose sound is tapped, so
++# the plugin taps tabs (for screen shares with audio) only when it is there.
++if(EXISTS "${CEF_ROOT}/UNMUTED_AUDIO_TAP.txt")
++  message(STATUS "CEF taps tab audio without muting: sharing other tabs' sound is on")
++  target_compile_definitions(${PLUGIN_NAME} PRIVATE CEF_UNMUTED_AUDIO_TAP)
++endif()
++
+ # Symbols are hidden by default to reduce the chance of accidental conflicts
+ # between plugins. This should not be removed; any symbols that should be
+ # exported should be explicitly exported with the FLUTTER_PLUGIN_EXPORT macro.

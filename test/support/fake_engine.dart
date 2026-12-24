@@ -139,8 +139,15 @@ class FakeEngine implements BrowserEngine {
   @override
   Stream<DownloadEvent> get downloads => downloadController.stream;
 
+  /// What the app asked for when it started the engine.
+  bool? cancelAllEcho;
+
   @override
-  Future<void> initialize() async {}
+  Future<void> initialize({bool cancelAllEcho = false}) async =>
+      this.cancelAllEcho = cancelAllEcho;
+
+  @override
+  bool canCancelAllEcho = true;
   @override
   BrowserView createView({
     required String initialUrl,
@@ -179,10 +186,55 @@ class FakeExtensionHost implements ExtensionHost {
         .replaceAll(r'\', '/')
         .split('/')
         .lastWhere((s) => s.isNotEmpty);
+    if (failNextLoad case final message?) {
+      failNextLoad = null;
+      throw StateError(message);
+    }
+    loads[path] = (loads[path] ?? 0) + 1;
     loaded[id] = path;
     return id;
   }
 
   @override
   Future<void> unload(String id) async => loaded.remove(id);
+
+  /// How many times each path was loaded (a reload loads it again).
+  final loads = <String, int>{};
+
+  /// Makes the next [load] fail with this message.
+  String? failNextLoad;
+
+  /// The console [inspectBackground] opens; null: nothing is running.
+  FakeExtensionConsole? console;
+
+  @override
+  Future<ExtensionConsole?> inspectBackground(String id) async => console;
+}
+
+class FakeExtensionConsole implements ExtensionConsole {
+  final controller = StreamController<ConsoleEntry>.broadcast();
+  final evaluated = <String>[];
+  final _done = Completer<void>();
+  bool closed = false;
+
+  @override
+  String get url => 'chrome-extension://fake/background.js';
+
+  @override
+  Stream<ConsoleEntry> get entries => controller.stream;
+
+  @override
+  Future<ConsoleEntry> evaluate(String expression) async {
+    evaluated.add(expression);
+    return ConsoleEntry(ConsoleLevel.result, 'result of $expression');
+  }
+
+  @override
+  Future<void> get done => _done.future;
+
+  /// The background stopped.
+  void stop() => _done.complete();
+
+  @override
+  Future<void> close() async => closed = true;
 }

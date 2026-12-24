@@ -513,6 +513,24 @@ void WebviewApp::OnBeforeCommandLineProcessing(const CefString &process_type, Ce
 
         command_line->AppendSwitchWithValue("disable-features", values);
 
+        // 6browser patch: Chromium's echo canceller knows only what this
+        // browser plays, so sound from other programs that the microphone
+        // picks up from the speakers goes out uncancelled: in a call the
+        // others hear it, and twice when it is also shared as system audio.
+        // With this the canceller's reference is everything the computer
+        // plays (the mode a page gets with echoCancellation: "all"), at the
+        // price of about 0.17 s more microphone delay.
+        if (m_cancelAllEcho)
+        {
+            std::string enabled = command_line->GetSwitchValue("enable-features");
+            if (enabled.find("SystemLoopbackAsAecReference") == size_t(-1))
+            {
+                enabled += enabled.empty() ? "" : ",";
+                enabled += "SystemLoopbackAsAecReference:forced_on/true";
+                command_line->AppendSwitchWithValue("enable-features", enabled);
+            }
+        }
+
         // 6browser patch: a DevTools connection to the browser target, used to
         // load and remove extensions at runtime. It is an anonymous pipe owned
         // by this process (see startCEF), never a network port, so no other
