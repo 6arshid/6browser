@@ -40,6 +40,10 @@ namespace stringpatch
 #include "system_audio_win.h"
 #include "include/cef_request_context.h"
 
+#if defined(OS_WIN)
+#include <dwmapi.h>
+#endif
+
 
 WebviewHandler::WebviewHandler() {
 
@@ -470,6 +474,14 @@ bool WebviewHandler::OnProcessMessageReceived(
         onJavaScriptChannelMessage(
             fun_name,param,stringpatch::to_string(js_callback_id), browser->GetIdentifier(), frame->GetIdentifier().ToString());
     }
+    else if (message_name == kPipSizeMessage) {
+        auto it = browser_map_.find(browser->GetIdentifier());
+        if (it == browser_map_.end()) return true;
+        it->second.pip_width = message->GetArgumentList()->GetInt(0);
+        it->second.pip_height = message->GetArgumentList()->GetInt(1);
+        applyPipSize(browser->GetIdentifier());
+        return true;
+    }
     else if (message_name == kCapturePickMessage) {
         // 6browser patch: the page called getDisplayMedia (webview_app.cc).
         CEF_REQUIRE_UI_THREAD();
@@ -637,6 +649,153 @@ void WebviewHandler::OnBeforeClose(CefRefPtr<CefBrowser> browser) {
     forgetBrowserRequests(browser->GetIdentifier());
 }
 
+// ---- 6browser patch: Document Picture-in-Picture windows ----
+
+namespace {
+#if defined(OS_WIN)
+// Content area (pixels) for a |width| x |height| DIP window in the bottom-right
+// corner of the monitor that shows |near_window|. Like Chrome, at most 80% of
+// the screen.
+RECT PipContentRect(HWND near_window, int width, int height) {
+    MONITORINFO monitor = {sizeof(monitor)};
+    GetMonitorInfoW(MonitorFromWindow(near_window, MONITOR_DEFAULTTOPRIMARY), &monitor);
+    const RECT& work = monitor.rcWork;
+    UINT dpi = near_window ? GetDpiForWindow(near_window) : 0;
+    if (!dpi) dpi = 96;
+    const LONG w = (std::min)(static_cast<LONG>(MulDiv(width, dpi, 96)),
+                              (work.right - work.left) * 8 / 10);
+    const LONG h = (std::min)(static_cast<LONG>(MulDiv(height, dpi, 96)),
+                              (work.bottom - work.top) * 8 / 10);
+    const LONG margin = MulDiv(16, dpi, 96);
+    RECT rect;
+    rect.right = work.right - margin;
+    rect.bottom = work.bottom - margin;
+    rect.left = rect.right - w;
+    rect.top = rect.bottom - h;
+    return rect;
+}
+
+void ResizePipContent(HWND window, int width, int height) {
+    RECT rect = PipContentRect(window, width, height);
+    AdjustWindowRectExForDpi(&rect, static_cast<DWORD>(GetWindowLongPtrW(window, GWL_STYLE)), FALSE,
+                             static_cast<DWORD>(GetWindowLongPtrW(window, GWL_EXSTYLE)),
+                             GetDpiForWindow(window));
+    SetWindowPos(window, HWND_TOPMOST, rect.left, rect.top, rect.right - rect.left,
+                 rect.bottom - rect.top, SWP_NOACTIVATE);
+}
+
+// Dress CEF's plain popup as Chrome's PiP window: a dark title bar with the
+// site's name and only a close button.
+void StylePipWindow(HWND window, const std::string& opener_url) {
+    CefURLParts parts;
+    if (CefParseURL(opener_url, parts)) {
+        SetWindowTextW(window, CefString(&parts.host).ToWString().c_str());
+    }
+    const BOOL dark = TRUE;
+    DwmSetWindowAttribute(window, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
+    const COLORREF caption = RGB(0x20, 0x21, 0x24);
+    DwmSetWindowAttribute(window, 35 /* DWMWA_CAPTION_COLOR, Windows 11 */, &caption, sizeof(caption));
+    // IDI_APP_ICON of the runner.
+    if (HANDLE icon = LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(101), IMAGE_ICON,
+                                 GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON),
+                                 LR_SHARED)) {
+        SendMessageW(window, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(icon));
+    }
+    SetWindowLongPtrW(window, GWL_STYLE, GetWindowLongPtrW(window, GWL_STYLE) &
+                                             ~static_cast<LONG_PTR>(WS_MINIMIZEBOX | WS_MAXIMIZEBOX));
+    SetWindowPos(window, nullptr, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+}
+#endif
+
+class PipClient : public CefClient, public CefLifeSpanHandler, public CefDisplayHandler {
+public:
+    PipClient(CefRefPtr<WebviewHandler> handler, int opener_id)
+        : handler_(handler), opener_id_(opener_id) {}
+
+    CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
+    CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
+
+    void OnAfterCreated(CefRefPtr<CefBrowser> browser) override {
+        handler_->pipOpened(opener_id_, browser);
+    }
+    void OnBeforeClose(CefRefPtr<CefBrowser> browser) override {
+        handler_->pipClosed(opener_id_, browser);
+    }
+    // Links in the window open as tabs, like the page's own.
+    bool OnBeforePopup(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, int popup_id,
+                       const CefString& target_url, const CefString& target_frame_name,
+                       CefLifeSpanHandler::WindowOpenDisposition target_disposition,
+                       bool user_gesture, const CefPopupFeatures& popupFeatures,
+                       CefWindowInfo& windowInfo, CefRefPtr<CefClient>& client,
+                       CefBrowserSettings& settings, CefRefPtr<CefDictionaryValue>& extra_info,
+                       bool* no_javascript_access) override {
+        handler_->pipLink(opener_id_, target_url, target_disposition, user_gesture);
+        return true;
+    }
+#if defined(OS_WIN)
+    // window.resizeTo() / resizeBy() in the window.
+    bool OnContentsBoundsChange(CefRefPtr<CefBrowser> browser, const CefRect& bounds) override {
+        HWND window = GetAncestor(browser->GetHost()->GetWindowHandle(), GA_ROOT);
+        if (!window || bounds.width <= 0 || bounds.height <= 0) return false;
+        ResizePipContent(window, bounds.width, bounds.height);
+        return true;
+    }
+#endif
+
+private:
+    CefRefPtr<WebviewHandler> handler_;
+    const int opener_id_;
+    IMPLEMENT_REFCOUNTING(PipClient);
+};
+}  // namespace
+
+void WebviewHandler::pipOpened(int openerId, CefRefPtr<CefBrowser> pip) {
+    auto it = browser_map_.find(openerId);
+    if (it == browser_map_.end() || !it->second.browser) return;
+    it->second.pip = pip;
+#if defined(OS_WIN)
+    if (HWND window = GetAncestor(pip->GetHost()->GetWindowHandle(), GA_ROOT)) {
+        auto main = it->second.browser->GetMainFrame();
+        StylePipWindow(window, main ? main->GetURL().ToString() : "");
+    }
+#endif
+    applyPipSize(openerId);
+    if (!it->second.host_visible) it->second.browser->GetHost()->WasHidden(false);
+}
+
+void WebviewHandler::pipClosed(int openerId, CefRefPtr<CefBrowser> pip) {
+    auto it = browser_map_.find(openerId);
+    // A page that opens a second window closes the first one.
+    if (it == browser_map_.end() || !it->second.pip || !it->second.pip->IsSame(pip)) return;
+    it->second.pip = nullptr;
+    if (!it->second.host_visible && it->second.browser) {
+        it->second.browser->GetHost()->WasHidden(true);
+    }
+}
+
+void WebviewHandler::pipLink(int openerId, const CefString& url, int disposition, bool user_gesture) {
+    auto it = browser_map_.find(openerId);
+    if (it != browser_map_.end() && it->second.browser) {
+        openInNewTab(it->second.browser, url, disposition, user_gesture);
+    }
+}
+
+// For a window made before the page's size arrived.
+void WebviewHandler::applyPipSize(int openerId) {
+    auto it = browser_map_.find(openerId);
+    if (it == browser_map_.end()) return;
+    browser_info& info = it->second;
+    if (!info.pip || !info.pip_unsized || info.pip_width <= 0) return;
+#if defined(OS_WIN)
+    if (HWND window = GetAncestor(info.pip->GetHost()->GetWindowHandle(), GA_ROOT)) {
+        ResizePipContent(window, info.pip_width, info.pip_height);
+    }
+#endif
+    info.pip_unsized = false;
+    info.pip_width = info.pip_height = 0;
+}
+
 bool WebviewHandler::OnBeforePopup(CefRefPtr<CefBrowser> browser,
                                   CefRefPtr<CefFrame> frame,
                                   int popup_id,
@@ -652,34 +811,35 @@ bool WebviewHandler::OnBeforePopup(CefRefPtr<CefBrowser> browser,
                                   bool* no_javascript_access) {
     // 6browser patch: Document Picture-in-Picture (e.g. Google Meet's "Open
     // picture-in-picture") must get its own popup. Cancelling it, as done for
-    // ordinary popups below, crashes the browser process inside libcef. Use
-    // CEF's default handling (a native always-on-top window, as cefclient
-    // does); a null client keeps it out of our off-screen browser bookkeeping.
+    // ordinary popups below, crashes the browser process inside libcef. It is
+    // a native always-on-top window; its own client keeps it out of our
+    // off-screen browser bookkeeping.
     if (target_disposition == CEF_WOD_NEW_PICTURE_IN_PICTURE) {
-        client = nullptr;
+        client = new PipClient(this, browser->GetIdentifier());
+        int width = 480;
+        int height = 270;
+        auto it = browser_map_.find(browser->GetIdentifier());
+        if (it != browser_map_.end()) {
+            // The page's size normally arrives first (see kPipSizeMessage);
+            // otherwise pipOpened or the message itself applies it.
+            browser_info& info = it->second;
+            info.pip_unsized = info.pip_width <= 0;
+            if (!info.pip_unsized) {
+                width = info.pip_width;
+                height = info.pip_height;
+                info.pip_width = info.pip_height = 0;
+            }
+        }
 #if defined(OS_WIN)
         // Off-screen browsers have no native video PiP, so this window also
         // hosts <video> PiP (see the shim in webview_app.cc). Make it behave
         // like Chrome's: always on top, in the bottom-right corner of the
-        // monitor that shows the app. Sizes from the page are in DIP.
-        HWND app = browser->GetHost()->GetWindowHandle();
-        MONITORINFO monitor = {sizeof(monitor)};
-        if (GetMonitorInfoW(MonitorFromWindow(app, MONITOR_DEFAULTTONEAREST), &monitor)) {
-            const UINT dpi = (app && GetDpiForWindow(app)) ? GetDpiForWindow(app) : 96;
-            const double scale = dpi / 96.0;
-            const RECT& work = monitor.rcWork;
-            const int width = static_cast<int>(
-                (popupFeatures.widthSet ? popupFeatures.width : 480) * scale);
-            const int height = static_cast<int>(
-                (popupFeatures.heightSet ? popupFeatures.height : 270) * scale);
-            const int margin = static_cast<int>(16 * scale);
-            windowInfo.bounds.width = (std::min)(width, static_cast<int>(work.right - work.left));
-            windowInfo.bounds.height = (std::min)(height, static_cast<int>(work.bottom - work.top));
-            windowInfo.bounds.x = work.right - windowInfo.bounds.width - margin;
-            // Bounds are the content area; CEF adds the frame around it.
-            windowInfo.bounds.y = work.bottom - windowInfo.bounds.height - margin -
-                                  GetSystemMetricsForDpi(SM_CYCAPTION, dpi);
-        }
+        // monitor that shows the app.
+        const RECT content = PipContentRect(browser->GetHost()->GetWindowHandle(), width, height);
+        windowInfo.bounds.x = content.left;
+        windowInfo.bounds.y = content.top;
+        windowInfo.bounds.width = content.right - content.left;
+        windowInfo.bounds.height = content.bottom - content.top;
         windowInfo.ex_style |= WS_EX_TOPMOST;
 #endif
         return false;
@@ -1066,6 +1226,11 @@ void WebviewHandler::setVisible(int browserId, bool visible) {
     }
     auto it = browser_map_.find(browserId);
     if (it == browser_map_.end() || !it->second.browser) return;
+    it->second.host_visible = visible;
+    // 6browser patch: a hidden page stops rendering, and with it what the page
+    // draws into its Picture-in-Picture window (a Google Meet call). Chrome
+    // keeps painting such a tab too; pipClosed hides it later.
+    if (!visible && it->second.pip) return;
     auto host = it->second.browser->GetHost();
     host->WasHidden(!visible);
     if (visible) host->Invalidate(PET_VIEW);

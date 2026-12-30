@@ -291,6 +291,13 @@ Still untested: Web Store "Add to Chrome" in Chrome style (needs a manual click)
 
 ## Proprietary codecs: YouTube live (2026-10-19)
 
+> **In effect since the engine build of 2026-12-30.** Up to 1.0.12 the app
+> shipped the *stock* engine (`libcef.dll` MD5 `6602c82c...`), although
+> `cef_codecs` was believed to have the codecs. With the new build
+> `canPlayType` and MSE accept H.264 and AAC, an H.264 MP4 plays to the end,
+> and Instagram reels play. HEVC is still off. After any engine change run
+> `tool/engine_probe.dart` against an H.264 file; do not go by the folder name.
+
 YouTube live streams showed "Your browser can't play this video". Live streams
 are served only as H.264 video with AAC audio (there is no Opus track for
 live), and the CEF builds from the Spotify CDN are built without proprietary
@@ -305,6 +312,20 @@ the OS decoders, works for H.264 on Windows but still has no AAC decoder.)
   official tarball `chromium-149.0.7827.156.tar.xz` (git fetches from
   googlesource kept failing on this network), `--minimal-distrib-only`.
   Needs the Windows SDK "Debugging Tools" (installed) and VS Build Tools on E:.
+- What the build needed on Windows (all in `E:\cef_build`):
+  - The tarball has symlinks `tar` cannot create here, in the Linux sysroots
+    and in about 56 other places (`ash/webui/camera_app_ui`, mold, ...).
+    `extract.sh` unpacks in two passes and tolerates only those errors.
+  - `depot_tools` must be at the commit pinned in Chromium's `DEPS`
+    (`45dedc4c3`), otherwise CEF's `tarball_gclient` patch does not apply.
+  - The tarball lacks five Windows-only git dependencies: `gperf`, `perl`,
+    `microsoft_dxheaders/src`, `microsoft_webauthn/src`, `openxr/src` (all
+    under `third_party`). Fetch them at the commits in `DEPS`.
+  - `run_ninja.ps1` compiles (and resumes), `stop_ninja.ps1` stops it with the
+    state saved, `distrib.bat` makes the minimal distribution.
+  - Windows puts a hidden build in Efficiency mode: 20 compilers shared about
+    one core and speed dropped to a fifth. `unthrottle.ps1` turns that off for
+    the build's own processes.
 - Finished distribution goes to `E:\6browser-cef\cef_codecs`. The plugin uses
   it when the `CEF_CUSTOM_DISTRIB` environment variable points to it (a
   directory, archive or URL); `scripts/build_windows.ps1` and
@@ -460,9 +481,8 @@ audible, so the tap cannot be limited to the time of a share either. This
 cannot be shipped on the stock engine.
 
 - `tool/cef_patches/unmuted_audio_tap.patch`: the one-line CEF change (applies
-  to the checkout in `E:\cef_build\cg\cef`). Needs a full CEF build (the
-  Chromium tree was deleted after the codecs build; the tarball is still in
-  `src_archive`).
+  to the checkout in `E:\cef_build\cg\cef`). Not in the 2026-12-30 build; it needs an
+  incremental rebuild (the Chromium tree is still in `E:\cef_build\cg`).
 - `tool/cef_patches/tab_audio_tap_plugin.diff`: the plugin side (tap in
   `webview_handler`, mixer in `system_audio_win`), parked until the engine is
   rebuilt. It turns itself on only when the distribution carries
@@ -472,6 +492,23 @@ cannot be shipped on the stock engine.
   the plain `"loopback"` device (`media_access_query.cc`), so Chromium's own
   restrictOwnAudio path (Chrome's `desktop_capture_devices_util`) is never
   reached.
+
+## Document Picture-in-Picture windows (2026-12-29)
+
+Google Meet's window (and `<video>` PiP, which is built on it) is a native CEF
+popup with its own `PipClient` (`webview_handler.cc`). Measured with
+`tool/engine_probe.dart` (`PROBE_HIDE_AFTER` hides the page like a tab switch):
+
+- **The page behind it froze on a tab switch.** `WasHidden(true)` on an
+  off-screen browser stops its `requestAnimationFrame`, so whatever the page
+  draws into the window from its own side stopped too. Chrome keeps painting
+  such a tab. `setVisible(false)` now waits until the window closes
+  (`pipClosed`). Meanwhile the page sees `visibilityState` "visible".
+- **The size the page asks for was lost**: `CefPopupFeatures` is empty for PiP,
+  so every window was 480x270. The shim sends it as `kPipSizeMessage` before
+  calling the real `requestWindow`; it may also arrive after the window.
+- The window gets a dark title bar, the site's host, the app icon, and only a
+  close button. Its links open as tabs.
 
 ## Voice commands (2026-11-08)
 

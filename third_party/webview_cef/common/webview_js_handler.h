@@ -21,6 +21,8 @@ static const char kFocusedNodeChangedMessage[] = "FocusedNodeChanged";		 //eleme
 static const char kCapturePickMessage[] = "6b.capture.pick";
 static const char kCapturePickedMessage[] = "6b.capture.picked";
 static const char kCaptureAudioMessage[] = "6b.capture.audio";
+// 6browser patch: size (DIP) a page asks for its Picture-in-Picture window.
+static const char kPipSizeMessage[] = "6b.pip.size";
 static const char kCaptureChunkMessage[] = "6b.capture.chunk";
 
 struct JSValue {

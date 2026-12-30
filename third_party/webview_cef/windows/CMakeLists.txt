@@ -128,6 +128,7 @@ target_link_libraries(${PLUGIN_NAME} PRIVATE
   libcef_dll_wrapper
   imm32
   comctl32
+  dwmapi
   d3d11
   dxgi)
 

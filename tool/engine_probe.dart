@@ -10,6 +10,8 @@
 // PROBE_CACHE        the profile folder (default: a new temporary folder)
 // PROBE_SHARE_AUDIO  0 shares the screen without the computer's sound
 // PROBE_ECHO_ALL     1 starts the engine with cancelAllEcho
+// PROBE_HIDE_AFTER   hides the page after this many seconds, as switching to
+//                    another tab does (PROBE_SHOW_AFTER shows it again)
 // PROBE_EXTENSION    an unpacked extension's folder: loads it, reloads it,
 //                    opens its background console and posts what happened
 //                    to PROBE_REPORT as JSON
@@ -45,6 +47,14 @@ Future<void> main() async {
         sources.first;
     r.share(screen.id, audio: env['PROBE_SHARE_AUDIO'] != '0');
   });
+  for (final (name, visible) in [
+    ('PROBE_HIDE_AFTER', false),
+    ('PROBE_SHOW_AFTER', true),
+  ]) {
+    if (int.tryParse(env[name] ?? '') case final seconds?) {
+      Timer(Duration(seconds: seconds), () => view.setVisible(visible));
+    }
+  }
   if (env['PROBE_EXTENSION'] case final folder?) {
     unawaited(_probeExtension(engine, folder, env['PROBE_REPORT']));
   }

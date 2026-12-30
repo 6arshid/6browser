@@ -52,6 +52,14 @@ struct browser_info{
     // 6browser patch: the page may hand one link to an external app until
     // the user next clicks or types (Chrome's flood guard).
     bool external_link_allowed = true;
+    // 6browser patch: whether the host shows this tab, and the tab's Document
+    // Picture-in-Picture window. pip_width/height is the size (DIP) the page
+    // asked for, until a window takes it.
+    bool host_visible = true;
+    CefRefPtr<CefBrowser> pip;
+    int pip_width = 0;
+    int pip_height = 0;
+    bool pip_unsized = false;
 };
 
 // 6browser patch: what was under the cursor when a context menu was requested.
@@ -347,6 +355,11 @@ public:
     void reportZoomFor(int browserId);
     // 6browser patch: background tabs stop rendering, as in Chrome.
     void setVisible(int browserId, bool visible);
+    // Document Picture-in-Picture windows; called by their CefClient.
+    void pipOpened(int openerId, CefRefPtr<CefBrowser> pip);
+    void pipClosed(int openerId, CefRefPtr<CefBrowser> pip);
+    void pipLink(int openerId, const CefString& url, int disposition, bool user_gesture);
+    void applyPipSize(int openerId);
     void openInNewTab(CefRefPtr<CefBrowser> browser, const CefString& url,
                       int disposition, bool user_gesture);
     void offerExternalLink(CefRefPtr<CefBrowser> browser, const std::string& url,

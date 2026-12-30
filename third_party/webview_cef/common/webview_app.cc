@@ -16,8 +16,9 @@
 
 namespace {
 
-// See WebviewApp::OnContextCreated.
-const char kVideoPictureInPictureShim[] = R"JS((() => {
+// See WebviewApp::OnContextCreated. Evaluates to a function that receives
+// |native|; the page never sees it.
+const char kVideoPictureInPictureShim[] = R"JS((function (native) {
   // documentPictureInPicture is added a task after the page's context is
   // created (secure-context API), so set up once it exists.
   const setUp = () => {
@@ -26,6 +27,16 @@ const char kVideoPictureInPictureShim[] = R"JS((() => {
   const define = (target, name, value) => Object.defineProperty(target, name,
       {configurable: true, writable: true, value});
   let active = null;
+
+  // CEF does not pass on the size a page asks for (Google Meet asks for a
+  // tall window); tell the browser process before the window is made.
+  const proto = Object.getPrototypeOf(pip);
+  const openWindow = proto.requestWindow;
+  define(proto, 'requestWindow', function requestWindow(options) {
+    const size = (value, fallback) => value > 0 ? Math.min(Math.round(value), 10000) : fallback;
+    native.size(size(options?.width, 480), size(options?.height, 270));
+    return Reflect.apply(openWindow, this, arguments);
+  });
 
   const pipWindowFor = (win) => {
     const target = new EventTarget();
@@ -68,8 +79,11 @@ const char kVideoPictureInPictureShim[] = R"JS((() => {
     }
     if (active && active.video === this) return active.pipWindow;
     const ratio = this.videoWidth && this.videoHeight ? this.videoWidth / this.videoHeight : 16 / 9;
-    const width = 480;
-    const win = await pip.requestWindow({width, height: Math.round(width / ratio)});
+    // At most 480 on the longer side, so a vertical video stays small.
+    const win = await pip.requestWindow({
+      width: Math.round(Math.min(480, 480 * ratio)),
+      height: Math.round(Math.min(480, 480 / ratio)),
+    });
     if (active) restore(active);
 
     const doc = win.document;
@@ -117,7 +131,7 @@ const char kVideoPictureInPictureShim[] = R"JS((() => {
   return true;
   };
   if (!setUp() && window === top) setTimeout(setUp, 0);
-})();)JS";
+}))JS";
 
 // 6browser patch: getDisplayMedia. Alloy has no source picker (it shares
 // the whole desktop) and its system audio echoes the call back to the other
@@ -368,6 +382,39 @@ void InstallScreenShareShim(CefRefPtr<CefV8Context> context) {
         native->SetValue("pick", CefV8Value::CreateFunction("pick", bridge),
                          V8_PROPERTY_ATTRIBUTE_READONLY);
         native->SetValue("audio", CefV8Value::CreateFunction("audio", bridge),
+                         V8_PROPERTY_ATTRIBUTE_READONLY);
+        factory->ExecuteFunction(nullptr, {native});
+    }
+    context->Exit();
+}
+
+// native.size(width, height) of kVideoPictureInPictureShim.
+class PipBridge : public CefV8Handler {
+public:
+    bool Execute(const CefString& name, CefRefPtr<CefV8Value> object,
+                 const CefV8ValueList& arguments, CefRefPtr<CefV8Value>& retval,
+                 CefString& exception) override {
+        CefRefPtr<CefFrame> frame = CefV8Context::GetCurrentContext()->GetFrame();
+        if (!frame || arguments.size() != 2) return true;
+        CefRefPtr<CefProcessMessage> message = CefProcessMessage::Create(kPipSizeMessage);
+        message->GetArgumentList()->SetInt(0, arguments[0]->GetIntValue());
+        message->GetArgumentList()->SetInt(1, arguments[1]->GetIntValue());
+        frame->SendProcessMessage(PID_BROWSER, message);
+        return true;
+    }
+
+private:
+    IMPLEMENT_REFCOUNTING(PipBridge);
+};
+
+void InstallPictureInPictureShim(CefRefPtr<CefV8Context> context, const std::string& url) {
+    if (!context->Enter()) return;
+    CefRefPtr<CefV8Value> factory;
+    CefRefPtr<CefV8Exception> exception;
+    if (context->Eval(kVideoPictureInPictureShim, url, 0, factory, exception) && factory &&
+        factory->IsFunction()) {
+        CefRefPtr<CefV8Value> native = CefV8Value::CreateObject(nullptr, nullptr);
+        native->SetValue("size", CefV8Value::CreateFunction("size", new PipBridge()),
                          V8_PROPERTY_ATTRIBUTE_READONLY);
         factory->ExecuteFunction(nullptr, {native});
     }
@@ -699,9 +746,7 @@ void WebviewApp::OnContextCreated(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFr
     const std::string url = frame->GetURL().ToString();
     if (frame->IsMain() &&
         (url.rfind("https://", 0) == 0 || url.rfind("http://", 0) == 0)) {
-        CefRefPtr<CefV8Value> result;
-        CefRefPtr<CefV8Exception> exception;
-        context->Eval(kVideoPictureInPictureShim, url, 0, result, exception);
+        InstallPictureInPictureShim(context, url);
     }
     // 6browser patch: screen sharing with a source picker; every frame, as
     // iframes may share with allow="display-capture".
